@@ -3,12 +3,18 @@
 #include "tool_protocol.h"
 
 #include <wx/fileconf.h>
+#include <wx/filename.h>
 #include <wx/string.h>
+#include <wx/thread.h>
 
+#include <Poco/Exception.h>
 #include <Poco/SHA1Engine.h>
 #include <Poco/DigestStream.h>
 
+#include <map>
+#include <mutex>
 #include <ostream>
+#include <vector>
 #include "ui_event_post.h"
 
 wxDEFINE_EVENT(wxEVT_TOOL_PROTOCOL_DETECTED, wxThreadEvent);
@@ -22,7 +28,18 @@ namespace {
 // verdicts for reasoning models (Qwen3.8: thinks first by default) were
 // mostly "xml" because 64 tokens ran out inside the thinking block before
 // any tool call -- so every cached v2 result is re-probed once.
-constexpr const char* kCacheSchema = "v3";
+// v4: a missing heuristic marker no longer concludes "xml" (the smoke test
+// always runs), and a probe that never got an answer from the server
+// (server stopped/reloaded mid-probe: connection refused or reset) is no
+// longer cached.  v3 xml verdicts could come from either, and were saved
+// even when the UI dropped the result as stale without logging it -- so
+// every cached v3 result is re-probed once.
+// v5: the key now covers the model, mmproj and llama-server FILES (size
+// and modified time as well as path), so a model replaced in place or a
+// llama.cpp update re-probes; a smoke-test timeout is no longer cached
+// (it measured speed or a busy slot, not tool support).  v4 keys hashed
+// paths only and are pruned on the next write.
+constexpr const char* kCacheSchema = "v5";
 
 // Cache entries older than this (in seconds) are treated as misses
 // and re-probed.  Long enough that a typical user never re-probes
@@ -32,15 +49,58 @@ constexpr long long kCacheMaxAgeSeconds = 30LL * 24 * 60 * 60;  // 30 days
 
 constexpr const char* kCacheConfigSection = "ToolCapabilities";
 
-// SHA-1 of "<modelPath>\n<mmprojPath>" as a lowercase hex string.
-// Stable cache key — invalidates iff either path changes (model
-// reinstalled, mmproj added/removed/repaired).
-std::string CacheKey(const std::string& modelPath,
-                     const std::string& mmprojPath)
+// Path normalized so mixed separators / case name the same file
+// (same rule as the KV slot cache key in server_manager.cpp).
+std::string NormalizeForKey(const std::string& path)
 {
+    std::string out = path;
+    for (char& c : out) {
+        if (c == '\\') c = '/';
+#ifdef __WXMSW__
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+#endif
+    }
+    return out;
+}
+
+// "<normalized path>|sz=<bytes>|mt=<ticks>" -- the file's identity, not
+// just its name.  A .gguf replaced in place keeps its path but not its
+// size/time.  Empty path stays empty (no mmproj).  If a stat fails the
+// field is simply left out: a spurious miss re-probes (slow but
+// correct), never a wrong hit.
+std::string FileIdentity(const std::string& path)
+{
+    if (path.empty()) return std::string();
+    std::string id = NormalizeForKey(path);
+    wxFileName fn(wxString::FromUTF8(path));
+    const wxULongLong sz = fn.GetSize();
+    if (sz != wxInvalidSize) {
+        id += "|sz=";
+        id += sz.ToString().ToUTF8().data();
+    }
+    wxDateTime mtime;
+    if (fn.GetTimes(nullptr, &mtime, nullptr) && mtime.IsValid()) {
+        id += "|mt=";
+        id += std::to_string(static_cast<long long>(mtime.GetTicks()));
+    }
+    return id;
+}
+
+// SHA-1 hex over the schema tag and the three file identities.
+// Computed on the UI thread at kickoff (one stat per file), so the
+// worker and the later UI-thread save use exactly the key the lookup
+// used, even if a file changes while the probe runs.
+std::string CacheKey(const std::string& modelPath,
+                     const std::string& mmprojPath,
+                     const std::string& serverBinaryPath)
+{
+    const char kSep = '\x1f';
     Poco::SHA1Engine sha;
     Poco::DigestOutputStream dos(sha);
-    dos << modelPath << "\n" << mmprojPath;
+    dos << "toolproto-" << kCacheSchema << kSep
+        << FileIdentity(modelPath) << kSep
+        << FileIdentity(mmprojPath) << kSep
+        << FileIdentity(serverBinaryPath);
     dos.flush();
     return Poco::DigestEngine::digestToHex(sha.digest());
 }
@@ -157,7 +217,11 @@ Poco::JSON::Object::Ptr FetchProps(const std::string& baseUrl)
 
 // Step 2: heuristic.  Any tool marker in either the default or the
 // tool-use chat template counts as "could possibly emit tool_calls."
-// The smoke test in step 3 is the actual confirmation.
+// Informational only since cache schema v4: new model families invent
+// their own template tokens (Inkling 2 declares tools with
+// "tool_declare" / "<|content_xml|>"), so a missing marker is reported
+// in the log but never decides the protocol.  The smoke test in step 3
+// is the actual confirmation.
 bool RunHeuristic(const Poco::JSON::Object::Ptr& props,
                   std::string&                   reasonOut)
 {
@@ -184,9 +248,19 @@ bool RunHeuristic(const Poco::JSON::Object::Ptr& props,
         return true;
     }
 
-    reasonOut = "no tool markers found in chat templates";
+    reasonOut = "no known tool markers in chat templates";
     return false;
 }
+
+// Outcome of the smoke test.  Only an answer from the server is a
+// verdict about the model; a request that never completed says nothing
+// about it and must not be cached.
+enum class SmokeOutcome {
+    Native,      // tool_calls[0] named pwd -- native confirmed
+    NotNative,   // the server answered, but not with a pwd tool call
+    NoAnswer,    // connection refused/reset -- server gone mid-probe
+    TimedOut,    // no reply within 60 s -- slow model or busy slot
+};
 
 // Step 3: smoke test.  POST a minimal /v1/chat/completions request
 // with one tool defined (`pwd`, no side effects), tool_choice set
@@ -194,8 +268,8 @@ bool RunHeuristic(const Poco::JSON::Object::Ptr& props,
 // the response contains a tool_calls array with a function whose
 // name is "pwd", native is confirmed.  Anything else fails the
 // test and we fall back to XML for this model.
-bool RunSmokeTest(const std::string& baseUrl,
-                  std::string&       reasonOut)
+SmokeOutcome RunSmokeTest(const std::string& baseUrl,
+                          std::string&       reasonOut)
 {
     // Build the request body.
     Poco::JSON::Object::Ptr body = new Poco::JSON::Object;
@@ -279,16 +353,25 @@ bool RunSmokeTest(const std::string& baseUrl,
         if (resp.getStatus() != Poco::Net::HTTPResponse::HTTP_OK) {
             reasonOut = "smoke test HTTP " +
                         std::to_string(static_cast<int>(resp.getStatus()));
-            return false;
+            return SmokeOutcome::NotNative;   // the server answered: a verdict
         }
     }
+    catch (const Poco::TimeoutException& ex) {
+        // No reply within 60 s.  That measures the model's speed (a
+        // partly-offloaded model that thinks through all 512 tokens) or a
+        // slot busy with another request -- not whether the template can
+        // emit tool_calls.  XML for this session; never cached, so the
+        // next load asks again instead of locking XML in for 30 days.
+        reasonOut = std::string("smoke test timed out: ") + ex.displayText();
+        return SmokeOutcome::TimedOut;
+    }
     catch (const std::exception& ex) {
-        reasonOut = std::string("smoke test exception: ") + ex.what();
-        return false;
+        reasonOut = std::string("smoke test got no answer: ") + ex.what();
+        return SmokeOutcome::NoAnswer;
     }
     catch (...) {
-        reasonOut = "smoke test: unknown exception";
-        return false;
+        reasonOut = "smoke test got no answer: unknown exception";
+        return SmokeOutcome::NoAnswer;
     }
 
     // Parse the response and look for choices[0].message.tool_calls[0]
@@ -299,48 +382,48 @@ bool RunSmokeTest(const std::string& baseUrl,
         auto root = var.extract<Poco::JSON::Object::Ptr>();
         if (!root) {
             reasonOut = "smoke test: response not a JSON object";
-            return false;
+            return SmokeOutcome::NotNative;
         }
 
         auto choices = root->getArray("choices");
         if (!choices || choices->size() == 0) {
             reasonOut = "smoke test: no choices in response";
-            return false;
+            return SmokeOutcome::NotNative;
         }
 
         auto choice0 = choices->getObject(0);
         if (!choice0) {
             reasonOut = "smoke test: choices[0] not an object";
-            return false;
+            return SmokeOutcome::NotNative;
         }
 
         auto message = choice0->getObject("message");
         if (!message) {
             reasonOut = "smoke test: choices[0].message missing";
-            return false;
+            return SmokeOutcome::NotNative;
         }
 
         if (!message->has("tool_calls")) {
             reasonOut = "smoke test: message.tool_calls absent";
-            return false;
+            return SmokeOutcome::NotNative;
         }
 
         auto toolCalls = message->getArray("tool_calls");
         if (!toolCalls || toolCalls->size() == 0) {
             reasonOut = "smoke test: tool_calls absent or empty";
-            return false;
+            return SmokeOutcome::NotNative;
         }
 
         auto call0 = toolCalls->getObject(0);
         if (!call0) {
             reasonOut = "smoke test: tool_calls[0] not an object";
-            return false;
+            return SmokeOutcome::NotNative;
         }
 
         auto fn = call0->getObject("function");
         if (!fn) {
             reasonOut = "smoke test: tool_calls[0].function missing";
-            return false;
+            return SmokeOutcome::NotNative;
         }
 
         std::string name;
@@ -350,19 +433,19 @@ bool RunSmokeTest(const std::string& baseUrl,
         if (name != "pwd") {
             reasonOut = "smoke test: tool name was '" + name +
                         "', expected 'pwd'";
-            return false;
+            return SmokeOutcome::NotNative;
         }
 
         reasonOut = "smoke test: native tool_calls confirmed";
-        return true;
+        return SmokeOutcome::Native;
     }
     catch (const std::exception& ex) {
         reasonOut = std::string("smoke test parse exception: ") + ex.what();
-        return false;
+        return SmokeOutcome::NotNative;
     }
     catch (...) {
         reasonOut = "smoke test: unknown parse exception";
-        return false;
+        return SmokeOutcome::NotNative;
     }
 }
 
@@ -379,36 +462,140 @@ bool SafeQueueProtocolDetectionResult(
     return LbQueueEventIfAlive(handler, aliveToken, ev);
 }
 
-} // anonymous namespace
+// ─── Shared probe bookkeeping ───────────────────────────────────
+// One probe per (server launch, model, mmproj).  Windows that ask while
+// it runs join the waiter list and all receive the result.  Heap
+// allocated and never freed: a detached worker can still be finishing
+// during static destruction at exit.
 
-const char* ToolProtocolName(ToolProtocol p)
+struct ProbeWaiter {
+    wxEvtHandler*                    handler;
+    std::weak_ptr<std::atomic<bool>> alive;
+};
+
+std::mutex& ProbeMutex()
 {
-    switch (p) {
-        case ToolProtocol::Native:  return "native";
-        case ToolProtocol::Xml:     return "xml";
-        case ToolProtocol::Unknown: return "unknown";
-    }
-    return "unknown";
+    static std::mutex* m = new std::mutex;
+    return *m;
 }
 
-// ─── Cache I/O ──────────────────────────────────────────────────
+std::map<std::string, std::vector<ProbeWaiter>>& InFlightProbes()
+{
+    static auto* m = new std::map<std::string, std::vector<ProbeWaiter>>;
+    return *m;
+}
 
-bool LoadCachedProtocol(const std::string& modelPath,
-                        const std::string& mmprojPath,
-                        ToolProtocol&      out)
+std::string InFlightKey(std::uint32_t generation,
+                        const std::string& baseUrl,
+                        const std::string& modelPath,
+                        const std::string& mmprojPath)
+{
+    const char kSep = '\x1f';
+    return std::to_string(generation) + kSep + baseUrl + kSep +
+           NormalizeForKey(modelPath) + kSep + NormalizeForKey(mmprojPath);
+}
+
+// Posts one copy of `result` to every window waiting on `waitKey`, and
+// retires the key so a later launch starts its own probe.
+void DeliverToWaiters(const std::string& waitKey,
+                      const ProtocolDetectionResult& result)
+{
+    std::vector<ProbeWaiter> waiters;
+    {
+        std::lock_guard<std::mutex> lock(ProbeMutex());
+        auto it = InFlightProbes().find(waitKey);
+        if (it != InFlightProbes().end()) {
+            waiters.swap(it->second);
+            InFlightProbes().erase(it);
+        }
+    }
+    for (const ProbeWaiter& w : waiters) {
+        auto* ev = new wxThreadEvent(wxEVT_TOOL_PROTOCOL_DETECTED);
+        ev->SetPayload<ProtocolDetectionResult>(result);
+        LbQueueEventIfAlive(w.handler, w.alive, ev);   // owns ev either way
+    }
+}
+
+// ─── Worker ─────────────────────────────────────────────────────
+// Runs /props + heuristic + smoke test, delivers to every waiter, and
+// self-deletes (wxTHREAD_DETACHED).  Never touches wxFileConfig: the
+// cache write rides on the result and is made by the UI thread.
+class ProtocolProbeWorker : public wxThread
+{
+public:
+    ProtocolProbeWorker(std::string waitKey,
+                        std::string baseUrl,
+                        std::string modelPath,
+                        std::string cacheKey)
+        : wxThread(wxTHREAD_DETACHED)
+        , m_waitKey(std::move(waitKey))
+        , m_baseUrl(std::move(baseUrl))
+        , m_modelPath(std::move(modelPath))
+        , m_cacheKey(std::move(cacheKey))
+    {
+    }
+
+protected:
+    ExitCode Entry() override
+    {
+        ProtocolDetectionResult result;
+        result.modelPath = m_modelPath;
+        result.cacheHit  = false;
+
+        // Step 1: /props
+        auto props = FetchProps(m_baseUrl);
+
+        // /props is an in-memory query; no answer means the server is
+        // gone or hung (stopped, ejected or reloaded while this probe
+        // ran).  That says nothing about the model, so use XML for this
+        // session and do NOT cache it -- the next load probes again.
+        if (!props) {
+            result.protocol = ToolProtocol::Xml;
+            result.reason   = "no /props payload - xml for this session, not cached";
+            DeliverToWaiters(m_waitKey, result);
+            return (ExitCode)0;
+        }
+
+        // Step 2: heuristic -- logged, but no longer decides anything.
+        std::string reason;
+        RunHeuristic(props, reason);
+
+        // Step 3: smoke test, always.
+        std::string smokeReason;
+        const SmokeOutcome smoke = RunSmokeTest(m_baseUrl, smokeReason);
+        result.protocol = (smoke == SmokeOutcome::Native) ? ToolProtocol::Native
+                                                          : ToolProtocol::Xml;
+        result.reason   = reason + "; " + smokeReason;
+        if (smoke == SmokeOutcome::NoAnswer || smoke == SmokeOutcome::TimedOut) {
+            result.reason += " - xml for this session, not cached";
+        } else {
+            result.cacheKey       = m_cacheKey;
+            result.cacheValue     = FormatCacheValue(result.protocol);
+            result.cacheCommitted = std::make_shared<std::atomic<bool>>(false);
+        }
+
+        DeliverToWaiters(m_waitKey, result);
+        return (ExitCode)0;
+    }
+
+private:
+    std::string m_waitKey;
+    std::string m_baseUrl;
+    std::string m_modelPath;
+    std::string m_cacheKey;
+};
+
+// ─── Cache I/O (UI thread) ──────────────────────────────────────
+
+bool LoadCachedProtocol(const std::string& cacheKey, ToolProtocol& out)
 {
     out = ToolProtocol::Unknown;
 
     wxFileConfig cfg("LlamaBoss");
-    wxString prevPath = cfg.GetPath();
     cfg.SetPath(wxString::FromUTF8(std::string("/") + kCacheConfigSection));
 
-    std::string key = CacheKey(modelPath, mmprojPath);
     wxString value;
-    bool found = cfg.Read(wxString::FromUTF8(key), &value);
-
-    cfg.SetPath(prevPath);
-
+    const bool found = cfg.Read(wxString::FromUTF8(cacheKey), &value);
     if (!found || value.IsEmpty()) return false;
 
     ToolProtocol proto = ToolProtocol::Unknown;
@@ -422,83 +609,53 @@ bool LoadCachedProtocol(const std::string& modelPath,
     return true;
 }
 
-void SaveProtocolToCache(const std::string& modelPath,
-                         const std::string& mmprojPath,
-                         ToolProtocol       protocol)
+} // anonymous namespace
+
+const char* ToolProtocolName(ToolProtocol p)
 {
-    if (protocol != ToolProtocol::Native &&
-        protocol != ToolProtocol::Xml) {
-        return;   // Don't cache Unknown
+    switch (p) {
+        case ToolProtocol::Native:  return "native";
+        case ToolProtocol::Xml:     return "xml";
+        case ToolProtocol::Unknown: return "unknown";
     }
+    return "unknown";
+}
+
+void CommitProtocolCacheEntry(const ProtocolDetectionResult& result)
+{
+    if (result.cacheKey.empty() || result.cacheValue.empty()) return;
+    if (result.cacheCommitted &&
+        result.cacheCommitted->exchange(true, std::memory_order_acq_rel))
+        return;   // another window already saved this probe's verdict
 
     wxFileConfig cfg("LlamaBoss");
-    wxString prevPath = cfg.GetPath();
     cfg.SetPath(wxString::FromUTF8(std::string("/") + kCacheConfigSection));
 
-    std::string key = CacheKey(modelPath, mmprojPath);
-    cfg.Write(wxString::FromUTF8(key),
-              wxString::FromUTF8(FormatCacheValue(protocol)));
-    cfg.Flush();
-
-    cfg.SetPath(prevPath);
-}
-
-// ─── Worker ─────────────────────────────────────────────────────
-
-ProtocolProbeWorker::ProtocolProbeWorker(
-    wxEvtHandler* handler,
-    std::weak_ptr<std::atomic<bool>> aliveToken,
-    std::string baseUrl,
-    std::string modelPath,
-    std::string mmprojPath)
-    : wxThread(wxTHREAD_DETACHED)
-    , m_handler(handler)
-    , m_aliveToken(aliveToken)
-    , m_baseUrl(std::move(baseUrl))
-    , m_modelPath(std::move(modelPath))
-    , m_mmprojPath(std::move(mmprojPath))
-{
-}
-
-bool ProtocolProbeWorker::SafePost(wxThreadEvent* ev)
-{
-    return LbQueueEventIfAlive(m_handler, m_aliveToken, ev);
-}
-
-wxThread::ExitCode ProtocolProbeWorker::Entry()
-{
-    ProtocolDetectionResult result;
-    result.modelPath = m_modelPath;
-    result.cacheHit  = false;
-
-    // Step 1: /props
-    auto props = FetchProps(m_baseUrl);
-
-    // Step 2: heuristic
-    std::string reason;
-    bool heuristicOk = RunHeuristic(props, reason);
-    if (!heuristicOk) {
-        result.protocol = ToolProtocol::Xml;
-        result.reason   = reason;
-        SaveProtocolToCache(m_modelPath, m_mmprojPath, result.protocol);
-
-        auto* ev = new wxThreadEvent(wxEVT_TOOL_PROTOCOL_DETECTED);
-        ev->SetPayload<ProtocolDetectionResult>(result);
-        SafePost(ev);
-        return (ExitCode)0;
+    // Prune while we're here: entries from older schemas (v4 keys were
+    // path-only and can never be looked up again) and expired ones.
+    // Collect first -- deleting while enumerating is not safe.
+    std::vector<wxString> stale;
+    {
+        wxString name;
+        long cookie = 0;
+        bool more = cfg.GetFirstEntry(name, cookie);
+        while (more) {
+            wxString v;
+            ToolProtocol p = ToolProtocol::Unknown;
+            long long age = 0;
+            if (!cfg.Read(name, &v) ||
+                !ParseCacheValue(std::string(v.ToUTF8().data()), p, age) ||
+                age < 0 || age > kCacheMaxAgeSeconds)
+                stale.push_back(name);
+            more = cfg.GetNextEntry(name, cookie);
+        }
     }
+    for (const wxString& name : stale)
+        cfg.DeleteEntry(name, /*bDeleteGroupIfEmpty=*/false);
 
-    // Step 3: smoke test
-    std::string smokeReason;
-    bool smokeOk = RunSmokeTest(m_baseUrl, smokeReason);
-    result.protocol = smokeOk ? ToolProtocol::Native : ToolProtocol::Xml;
-    result.reason   = reason + "; " + smokeReason;
-    SaveProtocolToCache(m_modelPath, m_mmprojPath, result.protocol);
-
-    auto* ev = new wxThreadEvent(wxEVT_TOOL_PROTOCOL_DETECTED);
-    ev->SetPayload<ProtocolDetectionResult>(result);
-    SafePost(ev);
-    return (ExitCode)0;
+    cfg.Write(wxString::FromUTF8(result.cacheKey),
+              wxString::FromUTF8(result.cacheValue));
+    cfg.Flush();
 }
 
 // ─── Public kickoff ─────────────────────────────────────────────
@@ -509,7 +666,9 @@ bool KickOffToolProtocolDetection(
     const std::string&               baseUrl,
     const std::string&               modelPath,
     const std::string&               mmprojPath,
-    bool                             serverJinjaEnabled)
+    bool                             serverJinjaEnabled,
+    std::uint32_t                    serverLaunchGeneration,
+    const std::string&               serverBinaryPath)
 {
     if (!handler || modelPath.empty()) return false;
 
@@ -531,8 +690,9 @@ bool KickOffToolProtocolDetection(
     // no worker needed.  Use wxQueueEvent so the handler still
     // sees it on its event-processing thread and not synchronously
     // mid-OnServerReady.
+    const std::string cacheKey = CacheKey(modelPath, mmprojPath, serverBinaryPath);
     ToolProtocol cached = ToolProtocol::Unknown;
-    if (LoadCachedProtocol(modelPath, mmprojPath, cached)) {
+    if (LoadCachedProtocol(cacheKey, cached)) {
         ProtocolDetectionResult r;
         r.protocol  = cached;
         r.cacheHit  = true;
@@ -542,12 +702,32 @@ bool KickOffToolProtocolDetection(
         return SafeQueueProtocolDetectionResult(handler, aliveToken, r);
     }
 
-    // Cache miss — spawn the probe worker.  Detached thread; it
-    // posts the event and self-deletes.
-    auto* worker = new ProtocolProbeWorker(
-        handler, aliveToken, baseUrl, modelPath, mmprojPath);
+    // Cache miss.  Join the probe already running for this launch, if
+    // any -- llama-server has one slot, so a second smoke test would
+    // only queue behind the first and risk the 60 s timeout.
+    const std::string waitKey =
+        InFlightKey(serverLaunchGeneration, baseUrl, modelPath, mmprojPath);
+    {
+        std::lock_guard<std::mutex> lock(ProbeMutex());
+        auto& inFlight = InFlightProbes();
+        auto it = inFlight.find(waitKey);
+        if (it != inFlight.end()) {
+            it->second.push_back({ handler, aliveToken });
+            return true;
+        }
+        inFlight[waitKey].push_back({ handler, aliveToken });
+    }
+
+    // First asker: start the worker.  Detached; it delivers to every
+    // waiter and self-deletes.
+    auto* worker = new ProtocolProbeWorker(waitKey, baseUrl, modelPath, cacheKey);
     if (worker->Run() != wxTHREAD_NO_ERROR) {
         delete worker;
+        // Nobody else can have joined: kickoff runs on the UI thread
+        // and this is the same call.  Retire the key so the next load
+        // tries again.
+        std::lock_guard<std::mutex> lock(ProbeMutex());
+        InFlightProbes().erase(waitKey);
         return false;
     }
     return true;

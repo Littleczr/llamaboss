@@ -27,6 +27,7 @@
 #include "ui_event_post.h"
 #include "lb_ssl.h"
 #include "repetition_guard.h"
+#include "completion_outcome.h"  // cut-off finish_reason (length, content_filter)
 
 // ═══════════════════════════════════════════════════════════════════
 //  Stream limits
@@ -1281,12 +1282,17 @@ wxThread::ExitCode ChatWorkerThread::Entry()
             // slot the model didn't name (rare but per-spec OK; we
             // synthesize "call_<idx>" so downstream threading has
             // something stable).
-            // An interrupted (repetition-stopped) reply carries no tool
-            // calls: they are unfinished at best, and must not be
-            // dispatched after telling the user the reply stopped.  The
-            // frame also refuses them (belt and braces for XML-protocol
-            // calls embedded in fullReply).
-            if (stats.stoppedForRepetition) {
+            // An interrupted reply carries no tool calls: they are
+            // unfinished at best, and must not be dispatched after telling
+            // the user the reply stopped.  Interrupted means the repetition
+            // guard stopped it, or the provider cut it off (finish_reason
+            // "length" / "content_filter", completion_outcome.h): a batch
+            // can end with one complete call and half of the next, and the
+            // complete one must not run either.  The frame also refuses
+            // them (belt and braces for XML-protocol calls embedded in
+            // fullReply).
+            if (stats.stoppedForRepetition ||
+                lb_completion::IsCutOff(stats.finishReason)) {
                 toolCalls.clear();
                 responsesToolCallsJson.clear();
                 responsesOutputJson.clear();

@@ -25,8 +25,8 @@ const int kTimeoutMs = 8000;
 
 // Split a version string into its numeric core components. Strips a leading
 // 'v' and everything from the first '-' or '+' (pre-release / build metadata).
-// IsNewer() compares this core first, then handles the common pre-release
-// promotion case separately (for example: 0.1.5 final > 0.1.5-beta1).
+// IsNewer() compares this core first, then the pre-release identifiers
+// (PrereleaseIds / ComparePrerelease) using Semantic Versioning precedence.
 std::vector<int> CoreParts(std::string v)
 {
     if (!v.empty() && (v[0] == 'v' || v[0] == 'V'))
@@ -49,6 +49,79 @@ std::vector<int> CoreParts(std::string v)
     }
     parts.push_back(cur.empty() ? 0 : std::atoi(cur.c_str()));
     return parts;
+}
+
+// Pre-release identifiers of a version string: "1.2.3-beta.2+win-x64" ->
+// {"beta", "2"}.  Build metadata (from the first '+') is discarded FIRST,
+// so a hyphen inside it ("+win-x64") is never mistaken for a pre-release.
+// Empty for a normal release.
+std::vector<std::string> PrereleaseIds(std::string v)
+{
+    if (!v.empty() && (v[0] == 'v' || v[0] == 'V'))
+        v.erase(0, 1);
+    const size_t plus = v.find('+');
+    if (plus != std::string::npos)
+        v.erase(plus);
+    std::vector<std::string> ids;
+    const size_t dash = v.find('-');
+    if (dash == std::string::npos)
+        return ids;
+    std::string cur;
+    for (size_t i = dash + 1; i <= v.size(); ++i) {
+        if (i == v.size() || v[i] == '.') {
+            ids.push_back(cur);
+            cur.clear();
+        } else {
+            cur.push_back(v[i]);
+        }
+    }
+    return ids;
+}
+
+bool AllDigits(const std::string& s)
+{
+    if (s.empty()) return false;
+    for (char c : s)
+        if (c < '0' || c > '9') return false;
+    return true;
+}
+
+// Semantic Versioning precedence for two pre-release lists with the same
+// numeric core.  <0: a is older, 0: same, >0: a is newer.
+//   * no pre-release (a final release) beats any pre-release
+//   * identifiers compare left to right: numeric ones numerically,
+//     alphanumeric ones in ASCII order, numeric below alphanumeric
+//   * if all shared identifiers are equal, the longer list is newer
+int ComparePrerelease(const std::vector<std::string>& a,
+                      const std::vector<std::string>& b)
+{
+    if (a.empty() || b.empty()) {
+        if (a.empty() && b.empty()) return 0;
+        return a.empty() ? 1 : -1;
+    }
+    const size_t n = a.size() < b.size() ? a.size() : b.size();
+    for (size_t i = 0; i < n; ++i) {
+        const bool an = AllDigits(a[i]);
+        const bool bn = AllDigits(b[i]);
+        if (an && bn) {
+            // Compare digit strings without overflow: strip leading zeros,
+            // then longer is larger, then lexical.
+            const size_t az = a[i].find_first_not_of('0');
+            const size_t bz = b[i].find_first_not_of('0');
+            const std::string as = az == std::string::npos ? "0" : a[i].substr(az);
+            const std::string bs = bz == std::string::npos ? "0" : b[i].substr(bz);
+            if (as.size() != bs.size()) return as.size() < bs.size() ? -1 : 1;
+            const int c = as.compare(bs);
+            if (c != 0) return c < 0 ? -1 : 1;
+        } else if (an != bn) {
+            return an ? -1 : 1;
+        } else {
+            const int c = a[i].compare(b[i]);
+            if (c != 0) return c < 0 ? -1 : 1;
+        }
+    }
+    if (a.size() == b.size()) return 0;
+    return a.size() < b.size() ? -1 : 1;
 }
 
 // Blocking HTTPS GET via WinHTTP. Returns true on HTTP 200, filling 'body'.
@@ -172,12 +245,10 @@ bool IsNewer(const std::string& remote, const std::string& local)
         if (rv != lv) return rv > lv;
     }
 
-    // Equal numeric core: treat a final release as newer than a local
-    // pre-release with the same core, e.g. 0.1.5 > 0.1.5-beta1.
-    // Build metadata (+build7) alone is not a pre-release marker.
-    const bool remotePre = remote.find('-') != std::string::npos;
-    const bool localPre  = local.find('-')  != std::string::npos;
-    return localPre && !remotePre;
+    // Equal numeric core: Semantic Versioning pre-release precedence.
+    // 0.1.5 > 0.1.5-beta.2 > 0.1.5-beta.1; build metadata (+win-x64) never
+    // affects the result.
+    return ComparePrerelease(PrereleaseIds(remote), PrereleaseIds(local)) > 0;
 }
 
 UpdateInfo CheckBlocking(const std::string& currentVersion)

@@ -110,30 +110,133 @@ def heading_level_from_style_id(style_id):
     return 0
 
 
+MC_NS_FALLBACK = 'Fallback'
+
+
+def iter_text_nodes(el):
+    # Depth-first walk of a paragraph's descendants in document order.
+    # Skips deleted text, field instructions, and the mc:Fallback copy of
+    # an mc:AlternateContent drawing (Word stores a text box twice: once
+    # under mc:Choice and once under mc:Fallback, so walking both would
+    # duplicate its text).
+    for child in el:
+        name = local_name(child.tag)
+        if name in ('delText', 'instrText', 'delInstrText'):
+            continue
+        if name == MC_NS_FALLBACK:
+            continue
+        yield child
+        yield from iter_text_nodes(child)
+
+
 def paragraph_text_from_xml(p_el):
     parts = []
-    for el in p_el.iter():
+    for el in iter_text_nodes(p_el):
         name = local_name(el.tag)
         if name == 't':
             parts.append(el.text or '')
-        elif name == 'tab':
+        elif name in ('tab', 'ptab'):
             parts.append('\t')
         elif name in ('br', 'cr'):
             parts.append('\n')
+        elif name == 'noBreakHyphen':
+            parts.append('-')
     return ''.join(parts).strip()
+
+
+# Block-level wrappers that Word puts around paragraphs, tables, rows and
+# cells without changing what they mean: content controls (w:sdt, whose
+# children live in w:sdtContent) and custom XML markup (w:customXml).
+# Every walker below looks through them so filled-in template fields and
+# whole sections inside a control are not silently dropped.
+def _wrapper_children(el):
+    name = local_name(el.tag)
+    if name == 'sdt':
+        content = el.find(W_TAG + 'sdtContent')
+        return list(content) if content is not None else []
+    if name == 'customXml':
+        return list(el)
+    return None
+
+
+def iter_block_items(container):
+    # Yields the w:p and w:tbl block items of a body, cell, or content
+    # control, in document order.  Works on both ElementTree and lxml
+    # (python-docx) elements and never modifies the tree.
+    return _walk(list(container), ('p', 'tbl'))
+
+
+def _iter_direct(container, wanted):
+    return _walk(list(container), (wanted,))
+
+
+def _walk(children, wanted):
+    for child in children:
+        if local_name(child.tag) in wanted:
+            yield child
+            continue
+        inner = _wrapper_children(child)
+        if inner is not None:
+            yield from _walk(inner, wanted)
+
+
+def iter_table_rows(tbl_el):
+    # Direct rows of THIS table only (never rows of a nested table).
+    return _iter_direct(tbl_el, 'tr')
+
+
+def iter_row_cells(tr_el):
+    return _iter_direct(tr_el, 'tc')
+
+
+def cell_grid_span(tc_el):
+    tcpr = tc_el.find(W_TAG + 'tcPr')
+    if tcpr is None:
+        return 1
+    span = tcpr.find(W_TAG + 'gridSpan')
+    if span is None:
+        return 1
+    try:
+        return max(1, int(word_attr(span, 'val') or '1'))
+    except ValueError:
+        return 1
+
+
+def nested_table_text(tbl_el):
+    # A table inside a table cell is rendered once, inside its owning
+    # cell: cells joined with " / ", rows with " <br> ".
+    rows = []
+    for tr in iter_table_rows(tbl_el):
+        cells = [cell_text(tc).strip() for tc in iter_row_cells(tr)]
+        cells = [c for c in cells if c]
+        if cells:
+            rows.append(' / '.join(cells))
+    return ' <br> '.join(rows)
+
+
+def cell_text(tc_el):
+    parts = []
+    for item in iter_block_items(tc_el):
+        if local_name(item.tag) == 'p':
+            t = paragraph_text_from_xml(item)
+            if t:
+                parts.append(md_escape(t).replace('|', '\\|'))
+        else:
+            t = nested_table_text(item)
+            if t:
+                parts.append(t)
+    return ' <br> '.join(parts) if parts else ' '
 
 
 def table_rows_from_xml(tbl_el):
     rows = []
-    for tr in tbl_el.findall('.//' + W_TAG + 'tr'):
+    for tr in iter_table_rows(tbl_el):
         cells = []
-        for tc in tr.findall(W_TAG + 'tc'):
-            paras = []
-            for p in tc.findall('.//' + W_TAG + 'p'):
-                t = paragraph_text_from_xml(p)
-                if t:
-                    paras.append(t.replace('|', '\\|'))
-            cells.append(' <br> '.join(paras) if paras else ' ')
+        for tc in iter_row_cells(tr):
+            cells.append(cell_text(tc))
+            # A merged cell keeps the columns aligned with blank
+            # placeholders instead of repeating its text.
+            cells.extend([' '] * (cell_grid_span(tc) - 1))
         if cells:
             rows.append(cells)
     return rows
@@ -153,10 +256,72 @@ def render_xml_table(tbl_el, out):
     out.append('')
 
 
+def render_body(body, style_names, out):
+    # Shared by the python-docx and fallback paths so both backends see
+    # the same content.  style_names maps a paragraph styleId to its
+    # style name ("Heading1" -> "heading 1"); missing ids fall back to
+    # the styleId heuristic.
+    counts = {'paragraphs': 0, 'tables': 0, 'headings': 0}
+    prev_was_blank = True
+    for item in iter_block_items(body):
+        if local_name(item.tag) == 'p':
+            counts['paragraphs'] += 1
+            text = md_escape(paragraph_text_from_xml(item))
+            style_id = paragraph_style_id(item)
+            style_name = style_names.get(style_id, '')
+            level = heading_level(style_name) or heading_level_from_style_id(style_id)
+            marker = list_marker(style_name)
+            if level > 0 and text:
+                counts['headings'] += 1
+                if not prev_was_blank:
+                    out.append('')
+                out.append('#' * level + ' ' + text)
+                out.append('')
+                prev_was_blank = True
+            elif marker is not None and text:
+                out.append(marker + text)
+                prev_was_blank = False
+            elif text:
+                out.append(text)
+                out.append('')
+                prev_was_blank = True
+            elif not prev_was_blank:
+                out.append('')
+                prev_was_blank = True
+        else:
+            counts['tables'] += 1
+            if not prev_was_blank:
+                out.append('')
+            render_xml_table(item, out)
+            prev_was_blank = True
+        # Sections (w:sectPr) and other non-content elements are skipped.
+    return counts
+
+
+def style_names_from_styles_xml(xml_bytes):
+    names = {}
+    if not xml_bytes:
+        return names
+    try:
+        root = ET.fromstring(xml_bytes)
+    except Exception:
+        return names
+    for st in root.iter(W_TAG + 'style'):
+        sid = word_attr(st, 'styleId')
+        name_el = st.find(W_TAG + 'name')
+        if sid and name_el is not None:
+            names[sid] = word_attr(name_el, 'val')
+    return names
+
+
 def extract_docx_fallback(target, word_dir, cwd, size_bytes):
     try:
         with zipfile.ZipFile(target, 'r') as zf:
             xml_bytes = zf.read('word/document.xml')
+            try:
+                styles_bytes = zf.read('word/styles.xml')
+            except KeyError:
+                styles_bytes = b''
     except KeyError:
         emit({'ok': False, 'helper': 'docx_extract_text', 'error': 'DOCX fallback could not find word/document.xml', 'path': str(target)}, 8)
     except Exception as ex:
@@ -171,9 +336,6 @@ def extract_docx_fallback(target, word_dir, cwd, size_bytes):
     if body is None:
         emit({'ok': False, 'helper': 'docx_extract_text', 'error': 'DOCX fallback could not locate document body', 'path': str(target)}, 8)
 
-    paragraph_count = 0
-    table_count = 0
-    heading_count = 0
     out = []
     out.append(f'# Extracted DOCX Text: {target.name}')
     out.append('')
@@ -190,33 +352,10 @@ def extract_docx_fallback(target, word_dir, cwd, size_bytes):
     out.append('## Content')
     out.append('')
 
-    prev_was_blank = True
-    for child in list(body):
-        name = local_name(child.tag)
-        if name == 'p':
-            paragraph_count += 1
-            text = paragraph_text_from_xml(child)
-            level = heading_level_from_style_id(paragraph_style_id(child))
-            if level > 0 and text:
-                heading_count += 1
-                if not prev_was_blank:
-                    out.append('')
-                out.append('#' * level + ' ' + text)
-                out.append('')
-                prev_was_blank = True
-            elif text:
-                out.append(text)
-                out.append('')
-                prev_was_blank = True
-            elif not prev_was_blank:
-                out.append('')
-                prev_was_blank = True
-        elif name == 'tbl':
-            table_count += 1
-            if not prev_was_blank:
-                out.append('')
-            render_xml_table(child, out)
-            prev_was_blank = True
+    counts = render_body(body, style_names_from_styles_xml(styles_bytes), out)
+    paragraph_count = counts['paragraphs']
+    table_count = counts['tables']
+    heading_count = counts['headings']
 
     word_dir.mkdir(parents=True, exist_ok=True)
     output_name = safe_name(target.stem) + '_extracted_text.md'
@@ -285,68 +424,6 @@ def md_escape(s):
     return s.replace('\x00', '')
 
 
-def render_paragraph(p, out, prev_was_blank):
-    text = md_escape((p.text or '').strip())
-    style = (p.style.name if p.style is not None else '') or ''
-    level = heading_level(style)
-    marker = list_marker(style)
-
-    if level > 0 and text:
-        if not prev_was_blank:
-            out.append('')
-        out.append('#' * level + ' ' + text)
-        out.append('')
-        return True   # this counts as ending with a blank line
-    if marker is not None and text:
-        out.append(marker + text)
-        return False
-    if text:
-        out.append(text)
-        out.append('')
-        return True
-    # Empty paragraph -- emit a blank line only if we don't already
-    # have one trailing the buffer.
-    if not prev_was_blank:
-        out.append('')
-        return True
-    return prev_was_blank
-
-
-def render_table(table, out):
-    rows = list(table.rows)
-    if not rows:
-        return
-    width = max(len(r.cells) for r in rows)
-    if width == 0:
-        return
-
-    def cell_text(cell):
-        # A cell may contain multiple paragraphs; join with <br> so the
-        # Markdown table cell renders coherently.  Strip surrounding
-        # whitespace and pipes that would break the table.
-        parts = []
-        for p in cell.paragraphs:
-            t = (p.text or '').strip()
-            if t:
-                parts.append(t.replace('|', '\\|'))
-        return ' <br> '.join(parts) if parts else ' '
-
-    # Header row uses the first row of the table.  Markdown tables
-    # require a header even if the source doesn't have one; this mirrors
-    # how most rendered Word tables read.
-    header = [cell_text(rows[0].cells[i]) if i < len(rows[0].cells) else ' '
-              for i in range(width)]
-    out.append('| ' + ' | '.join(header) + ' |')
-    out.append('|' + '|'.join([' --- '] * width) + '|')
-
-    for r in rows[1:]:
-        row_cells = [cell_text(r.cells[i]) if i < len(r.cells) else ' '
-                     for i in range(width)]
-        out.append('| ' + ' | '.join(row_cells) + ' |')
-
-    out.append('')
-
-
 def main():
     if len(sys.argv) != 3:
         emit({'ok': False, 'helper': 'docx_extract_text', 'error': 'docx_extract_text expects exactly two internal arguments: input path and fixed output directory'}, 2)
@@ -381,21 +458,19 @@ def main():
     except Exception as ex:
         emit({'ok': False, 'helper': 'docx_extract_text', 'error': 'Could not open DOCX: ' + str(ex), 'path': str(target)}, 6)
 
-    # Walk body children in document order so paragraphs and tables
-    # interleave the way they do in the source document.  python-docx
-    # exposes the body XML element directly; we identify each child by
-    # its tag and find the matching wrapper object via the element id.
-    try:
-        from docx.oxml.ns import qn
-        from docx.text.paragraph import Paragraph
-        from docx.table import Table
-    except Exception as ex:
-        emit({'ok': False, 'helper': 'docx_extract_text', 'error': 'python-docx internals not available: ' + str(ex)}, 8)
-
+    # python-docx parses the package; the body is walked with the same
+    # XML renderer the fallback uses, so both backends return the same
+    # text (content controls, nested tables, merged cells).  Style names
+    # come from python-docx's style table.
     body = doc.element.body
-    paragraph_count = 0
-    table_count = 0
-    heading_count = 0
+    style_names = {}
+    try:
+        for st in doc.styles:
+            sid = getattr(st, 'style_id', None)
+            if sid:
+                style_names[sid] = st.name or ''
+    except Exception:
+        style_names = {}
     out = []
     out.append(f'# Extracted DOCX Text: {target.name}')
     out.append('')
@@ -409,24 +484,10 @@ def main():
     out.append('## Content')
     out.append('')
 
-    prev_was_blank = True
-    for child in body.iterchildren():
-        tag = child.tag
-        if tag == qn('w:p'):
-            paragraph_count += 1
-            p = Paragraph(child, doc.part)
-            style_name = (p.style.name if p.style is not None else '') or ''
-            if heading_level(style_name) > 0 and (p.text or '').strip():
-                heading_count += 1
-            prev_was_blank = render_paragraph(p, out, prev_was_blank)
-        elif tag == qn('w:tbl'):
-            table_count += 1
-            t = Table(child, doc.part)
-            if not prev_was_blank:
-                out.append('')
-            render_table(t, out)
-            prev_was_blank = True
-        # Sections (w:sectPr) and other non-content elements are skipped.
+    counts = render_body(body, style_names, out)
+    paragraph_count = counts['paragraphs']
+    table_count = counts['tables']
+    heading_count = counts['headings']
 
     word_dir.mkdir(parents=True, exist_ok=True)
     output_name = safe_name(target.stem) + '_extracted_text.md'

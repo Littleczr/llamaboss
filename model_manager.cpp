@@ -15,6 +15,7 @@
 #include "model_url.h"          // pasted-link parsing (pure, unit-tested)
 #include "ui_event_post.h"
 #include "background_work.h"   // lb::BeginBackgroundWork (drained in MyApp::OnExit)
+#include "lb_themed_dialogs.h"  // LbThemedSingleChoiceDialog (companion owner picker)
 
 #include <wx/msgdlg.h>
 
@@ -744,6 +745,122 @@ void RemoveFolderIfEmpty(const wxString& folder)
 
 } // namespace
 
+bool ModelManagerDialog::ChooseCompanionDestination(const std::string& filename,
+                                                    std::string& destPath,
+                                                    std::string& selectPath,
+                                                    wxString& ownerLabel)
+{
+    destPath.clear();
+    selectPath.clear();
+    ownerLabel.clear();
+
+    const wxString file = wxString::FromUTF8(filename);
+    const bool projector = file.Lower().Contains("mmproj");
+    const wxString kind = projector ? "vision projector" : "draft model";
+
+    // The model selected in the list (if any) is offered first, so the
+    // common flow -- select the model, paste its projector link -- is
+    // one click.
+    std::string selectedPath;
+    const long sel = m_modelList->GetNextItem(-1, wxLIST_NEXT_ALL, wxLIST_STATE_SELECTED);
+    if (sel >= 0 && sel < static_cast<long>(m_modelPaths.size()))
+        selectedPath = m_modelPaths[static_cast<size_t>(sel)];
+
+    struct Option {
+        std::string folder;      // destination folder
+        std::string modelPath;   // row to select afterwards ("" = none)
+        wxString    label;
+        wxString    detail;
+        bool        isBundle = false;
+    };
+    std::vector<Option> options;
+    bool haveLoose = false;
+
+    for (const auto& e : ServerManager::ScanModels()) {
+        if (!e.isBundle) { haveLoose = true; continue; }
+        Option o;
+        o.folder    = e.bundleDir;
+        o.modelPath = e.ggufPath;
+        o.label     = wxString::FromUTF8(e.displayName);
+        o.isBundle  = true;
+        o.detail    = "Saved in the model's folder, " + o.label + ".";
+
+        // Another companion of the same kind already there?  Two of a
+        // kind in one bundle means neither is used (ambiguous pairing).
+        wxDir dir(wxString::FromUTF8(e.bundleDir));
+        if (dir.IsOpened()) {
+            wxString other;
+            bool more = dir.GetFirst(&other, "*.gguf", wxDIR_FILES);
+            while (more) {
+                const wxString lower = other.Lower();
+                const bool sameKind = projector
+                    ? lower.Contains("mmproj")
+                    : (lower.Contains("draft") && !lower.Contains("mmproj"));
+                if (sameKind && other.CmpNoCase(file) != 0) {
+                    o.detail += " This folder already has a " + kind + " (" + other +
+                                "); with two, LlamaBoss uses neither until you "
+                                "delete one.";
+                    break;
+                }
+                more = dir.GetNext(&other);
+            }
+        }
+
+        if (!selectedPath.empty() && path_safety::SameModelPath(e.ggufPath, selectedPath))
+            options.insert(options.begin(), o);
+        else
+            options.push_back(o);
+    }
+
+    // Loose models in the root pair with loose projectors by file name
+    // (FindMatchingMmproj); drafts are never paired outside a bundle.
+    if (haveLoose && projector) {
+        Option loose;
+        loose.folder = ServerManager::GetModelsDir();
+        loose.label  = "None of these: save it loose in the models folder";
+        loose.detail = "A loose projector pairs with a loose model whose file name matches.";
+        options.push_back(loose);
+    }
+
+    if (options.empty()) {
+        SetUrlStatus("Download the model first, then paste its " + kind + " link. "
+                     "LlamaBoss saves a " + kind + " in its model's folder so the "
+                     "two load together.", true);
+        return false;
+    }
+
+    wxArrayString labels, details;
+    for (const auto& o : options) {
+        labels.Add(o.label);
+        details.Add(o.detail);
+    }
+
+    const ThemeData fallback = ThemeManager::GetDarkTheme();
+    const ThemeData& t = m_theme ? *m_theme : fallback;
+    LbThemedSingleChoiceDialog dlg(
+        this, t, "Download Model",
+        "Which model is " + file + " for?\nIt is saved in that model's folder "
+        "so the two load together.",
+        labels, "Use this model");
+    dlg.SetItemDetails(details);
+    if (dlg.ShowModal() != wxID_OK) {
+        SetUrlStatus("Download not started.");
+        return false;
+    }
+    const int pick = dlg.GetSelection();
+    if (pick < 0 || static_cast<size_t>(pick) >= options.size()) {
+        SetUrlStatus("Download not started.");
+        return false;
+    }
+
+    const Option& chosen = options[static_cast<size_t>(pick)];
+    destPath   = std::string(wxFileName(wxString::FromUTF8(chosen.folder), file)
+                                 .GetFullPath().utf8_str());
+    selectPath = chosen.modelPath;
+    if (chosen.isBundle) ownerLabel = chosen.label;
+    return true;
+}
+
 void ModelManagerDialog::SetUrlStatus(const wxString& text, bool isError)
 {
     const ThemeData fallback = ThemeManager::GetDarkTheme();
@@ -801,28 +918,41 @@ void ModelManagerDialog::OnUrlButton(wxCommandEvent&)
 
     ServerManager::EnsureDataDirs();
     const wxString root = wxString::FromUTF8(ServerManager::GetModelsDir());
-
-    // Already downloaded?  Look in the root and, in casual mode, every
-    // bundle folder — the copy may have been filed into a folder.
-    // Companions (mmproj / draft) only check the root: their names are
-    // generic ("mmproj-F16.gguf"), so one found inside some other
-    // model's bundle is very likely a different file.
-    const bool searchBundles = ServerManager::IsCasualMode() &&
-                               !model_url::IsCompanionFilename(parsed.filename);
-    const std::string existing = FindExistingModelFile(
-        root, wxString::FromUTF8(parsed.filename), searchBundles);
-    if (!existing.empty()) {
-        SelectModelPath(existing);
-        const wxString where = BundleLabelFor(root, existing);
-        SetUrlStatus(wxString::FromUTF8(parsed.filename) +
-                     " is already in your models folder" +
-                     (where.empty() ? wxString(".") : " (in " + where + ")."));
-        return;
-    }
+    const bool companion = model_url::IsCompanionFilename(parsed.filename);
 
     m_pendingFilename = parsed.filename;
-    m_pendingDestPath = ChooseLinkDestPath(root, parsed.filename);
+    m_pendingCompanion = companion;
+    m_pendingOwnerLabel.clear();
+    m_pendingExistingPath.clear();
+    m_pendingSelectPath.clear();
     m_pendingCreatedDir.clear();
+
+    if (companion && ServerManager::IsCasualMode()) {
+        // A projector or draft is only used by the model whose bundle
+        // folder it sits in (ResolveBundleMmproj / ResolveBundleDraft),
+        // and the model picker doesn't list companions.  Ask which model
+        // it belongs to and save it in that folder: the same layout the
+        // catalog downloader uses (BuildMmprojDestPath).
+        std::string dest, select;
+        if (!ChooseCompanionDestination(parsed.filename, dest, select,
+                                        m_pendingOwnerLabel))
+            return;   // status already set
+        m_pendingDestPath = dest;
+        m_pendingSelectPath = select;
+        if (wxFileName::FileExists(wxString::FromUTF8(dest)))
+            m_pendingExistingPath = dest;
+    } else {
+        // Same name already on disk?  Look in the root and, in casual
+        // mode, every bundle folder (the copy may have been filed into a
+        // folder).  A name match is only a hint: a new revision of a
+        // model, or another repo's file, can share the name.  The probe
+        // result decides (OnProbeDone).
+        const bool searchBundles = ServerManager::IsCasualMode() && !companion;
+        m_pendingExistingPath = FindExistingModelFile(
+            root, wxString::FromUTF8(parsed.filename), searchBundles);
+        m_pendingDestPath = ChooseLinkDestPath(root, parsed.filename);
+        m_pendingSelectPath = m_pendingDestPath;
+    }
     const unsigned gen = ++m_probeGeneration;
     SetUrlState(UrlState::Checking);
     SetUrlStatus("Checking " + wxString::FromUTF8(parsed.filename) + "...");
@@ -857,11 +987,33 @@ void ModelManagerDialog::OnProbeDone(wxThreadEvent& ev)
     }
 
     // Size + free-space confirmation before anything large moves.
-    wxString sizeText = probe.sizeBytes > 0
-        ? wxString::FromUTF8(FormatSize(wxULongLong(static_cast<wxULongLong_t>(probe.sizeBytes))))
-        : wxString("unknown size");
-    wxString confirm = "Download " + name + " (" + sizeText + ")?\n\n";
+    auto sizeLabel = [](long long bytes) {
+        return wxString::FromUTF8(FormatSize(wxULongLong(static_cast<wxULongLong_t>(bytes))));
+    };
+    wxString sizeText = probe.sizeBytes > 0 ? sizeLabel(probe.sizeBytes)
+                                            : wxString("unknown size");
 
+    // A file with this name is already on disk and is the same size as
+    // the link: treat it as the same file (checked before the disk-space
+    // test, which a full drive would otherwise fail first).
+    if (!m_pendingExistingPath.empty() && probe.sizeBytes > 0) {
+        const wxULongLong have = wxFileName::GetSize(wxString::FromUTF8(m_pendingExistingPath));
+        if (have != wxInvalidSize &&
+            static_cast<long long>(have.GetValue()) == probe.sizeBytes) {
+            const wxString root = wxString::FromUTF8(ServerManager::GetModelsDir());
+            const wxString where = BundleLabelFor(root, m_pendingExistingPath);
+            SetUrlState(UrlState::Idle);
+            SelectModelPath(m_pendingCompanion ? m_pendingSelectPath : m_pendingExistingPath);
+            SetUrlStatus(name + " is already in your models folder" +
+                         (where.empty() ? wxString() : " (in " + where + ")") +
+                         " and is the same size as the linked file, so it was not "
+                         "downloaded again. Delete your copy first to force a fresh "
+                         "download.");
+            return;
+        }
+    }
+
+    wxString freeLine;
     wxDiskspaceSize_t freeBytes = 0;
     const bool haveFree = wxGetDiskSpace(
         wxString::FromUTF8(ServerManager::GetModelsDir()), nullptr, &freeBytes);
@@ -870,20 +1022,90 @@ void ModelManagerDialog::OnProbeDone(wxThreadEvent& ev)
         if (probe.sizeBytes > 0 && freeLL < probe.sizeBytes + kDiskHeadroomBytes) {
             SetUrlState(UrlState::Idle);
             SetUrlStatus("Not enough disk space: " + name + " needs " + sizeText +
-                         " and the drive has " +
-                         wxString::FromUTF8(FormatSize(wxULongLong(static_cast<wxULongLong_t>(freeLL)))) +
-                         " free.", true);
+                         " and the drive has " + sizeLabel(freeLL) + " free.", true);
             return;
         }
-        confirm += "Free space on the drive: " +
-                   wxString::FromUTF8(FormatSize(wxULongLong(static_cast<wxULongLong_t>(freeLL)))) + "\n";
+        freeLine = "Free space on the drive: " + sizeLabel(freeLL) + "\n";
     }
-    confirm += "Saved to: " + wxFileName(wxString::FromUTF8(m_pendingDestPath)).GetPath();
 
-    if (wxMessageBox(confirm, "Download Model", wxYES_NO | wxICON_QUESTION, this) != wxYES) {
-        SetUrlState(UrlState::Idle);
-        SetUrlStatus("Download not started.");
-        return;
+    if (!m_pendingExistingPath.empty()) {
+        // A file with this name is already on disk but its size differs
+        // from the link (or is unknown).  Let the user keep both or
+        // replace it -- never silently keep possibly stale bytes.
+        const std::string existing = m_pendingExistingPath;
+        const wxString root = wxString::FromUTF8(ServerManager::GetModelsDir());
+        const wxString where = BundleLabelFor(root, existing);
+        const wxString whereText = where.empty()
+            ? wxString("your models folder")
+            : "your models folder (in " + where + ")";
+        const wxULongLong existingSize = wxFileName::GetSize(wxString::FromUTF8(existing));
+        const long long existingLL = existingSize == wxInvalidSize
+            ? -1 : static_cast<long long>(existingSize.GetValue());
+
+        // llama-server keeps the model AND its projector/draft open, so
+        // either one being in use blocks a replace.
+        const bool loaded = IsLoadedModelPath(existing) ||
+                            (m_pendingCompanion && IsLoadedModelPath(m_pendingSelectPath));
+        const bool canKeepBoth = ServerManager::IsCasualMode() && !m_pendingCompanion;
+        const std::string newCopyPath = canKeepBoth
+            ? ChooseLinkDestPath(root, m_pendingFilename) : std::string();
+
+        wxString msg = name + " is already in " + whereText + ".\n\n";
+        if (probe.sizeBytes > 0 && existingLL >= 0) {
+            msg += "The linked file is a different size (yours: " + sizeLabel(existingLL) +
+                   ", link: " + sizeText + "), so it is probably a different "
+                   "version of the file.\n\n";
+        } else {
+            msg += "LlamaBoss can't tell whether the linked file is the same as yours.\n\n";
+        }
+        if (canKeepBoth) {
+            msg += "Keep both: saves the new file in its own folder (" +
+                   wxFileName(wxString::FromUTF8(newCopyPath)).GetPath() + ").\n";
+        }
+        msg += "Replace: overwrites your copy when the download finishes. If the "
+               "download fails, your copy is kept.";
+        if (loaded) msg += " This model is loaded right now; eject it before replacing it.";
+        msg += "\n\nDownload size: " + sizeText + "\n" + freeLine;
+
+        wxMessageDialog ask(this, msg, "Download Model",
+                            (canKeepBoth ? (wxYES_NO | wxCANCEL) : (wxYES_NO))
+                            | wxICON_QUESTION);
+        if (canKeepBoth) ask.SetYesNoCancelLabels("Keep both", "Replace", "Cancel");
+        else             ask.SetYesNoLabels("Replace", "Cancel");
+        const int answer = ask.ShowModal();
+
+        const bool replace = canKeepBoth ? (answer == wxID_NO) : (answer == wxID_YES);
+        const bool keepBoth = canKeepBoth && answer == wxID_YES;
+        if (!replace && !keepBoth) {
+            SetUrlState(UrlState::Idle);
+            SetUrlStatus("Download not started. Your copy of " + name + " is unchanged.");
+            return;
+        }
+        if (replace && loaded) {
+            SetUrlState(UrlState::Idle);
+            SetUrlStatus(name + " is loaded right now. Eject it, then paste the link "
+                         "again to replace it.", true);
+            return;
+        }
+        if (replace) {
+            // DownloadThread writes <dest>.download.* and only then swaps
+            // it over the existing file, so a failure keeps the old copy.
+            m_pendingDestPath = existing;
+            if (!m_pendingCompanion) m_pendingSelectPath = existing;
+        } else {
+            m_pendingDestPath = newCopyPath;
+            m_pendingSelectPath = newCopyPath;
+        }
+    } else {
+        wxString confirm = "Download " + name + " (" + sizeText + ")?\n\n";
+        confirm += freeLine;
+        confirm += "Saved to: " + wxFileName(wxString::FromUTF8(m_pendingDestPath)).GetPath();
+
+        if (wxMessageBox(confirm, "Download Model", wxYES_NO | wxICON_QUESTION, this) != wxYES) {
+            SetUrlState(UrlState::Idle);
+            SetUrlStatus("Download not started.");
+            return;
+        }
     }
 
     // Create the bundle folder now (not before the confirm), so saying
@@ -966,9 +1188,31 @@ void ModelManagerDialog::OnDownloadComplete(wxCommandEvent& ev)
     SetUrlState(UrlState::Idle);
     m_urlField->Clear();
     RefreshModelList();
-    SelectModelPath(m_pendingDestPath);
-    SetUrlStatus("Downloaded " + wxString::FromUTF8(m_pendingFilename) +
-                 ". It's now in your model picker.");
+    SelectModelPath(m_pendingSelectPath.empty() ? m_pendingDestPath : m_pendingSelectPath);
+
+    const wxString name = wxString::FromUTF8(m_pendingFilename);
+    if (!m_pendingCompanion) {
+        SetUrlStatus("Downloaded " + name + ". It's now in your model picker.");
+        return;
+    }
+    // Companions are not listed in the picker; say where it went and
+    // which model will use it.
+    const bool projector = wxString::FromUTF8(m_pendingFilename).Lower().Contains("mmproj");
+    if (!m_pendingOwnerLabel.empty()) {
+        wxString text = "Downloaded " + name + " into " + m_pendingOwnerLabel +
+                        ". It loads with that model the next time the model starts";
+        if (IsLoadedModelPath(m_pendingSelectPath))
+            text += " (eject it and load it again to use it now)";
+        SetUrlStatus(text + ".");
+    } else if (projector) {
+        SetUrlStatus("Downloaded " + name + " to the models folder. Projectors aren't "
+                     "listed in the model picker; this one pairs with a loose model "
+                     "whose file name matches.");
+    } else {
+        SetUrlStatus("Downloaded " + name + " to the models folder. Draft models "
+                     "aren't listed in the model picker, and are only used from "
+                     "inside a model's own folder in the default models location.");
+    }
 }
 
 void ModelManagerDialog::OnDownloadError(wxCommandEvent& ev)

@@ -171,6 +171,11 @@ public:
     // server-runtime capability, not only a model/template capability.
     bool IsCurrentServerJinjaEnabled() const { return m_currentJinjaEnabled; }
 
+    // Full path of the llama-server.exe the running process was started
+    // from (empty when none is running).  Part of the tool-protocol cache
+    // key, so a llama.cpp update re-probes every model.
+    std::string GetCurrentServerBinary() const { return m_currentServerBinary; }
+
     // Accessors
     std::string GetBaseUrl() const;
     ServerLaunchGeneration GetLaunchGeneration() const
@@ -428,6 +433,7 @@ private:
     // because they describe the running server rather than retry intent.
     bool          m_currentMtpEnabled   = false;
     bool          m_currentJinjaEnabled = false;
+    std::string   m_currentServerBinary;
 
     ServerLaunchGeneration AdvanceLaunchGeneration();
     void StopServerInternal(bool invalidateGeneration);

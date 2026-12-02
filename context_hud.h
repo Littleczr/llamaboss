@@ -2,8 +2,9 @@
 //
 // Context details panel ("HUD"): a small themed panel pinned to the
 // bottom-right corner of the chat view, opened and closed by clicking the
-// ctx meter in the top bar.  Shows what the context window is made of,
-// the last reply's speed/timings, and averages for this chat.
+// ctx meter in the top bar.  Shows what the context window is made of
+// (a stacked bar with a legend row per part), the last reply's
+// speed/timings, and averages for this chat.
 //
 // It stays open while you keep chatting and updates live: MyFrame calls
 // SetModel() whenever the meter refreshes (every completed reply, New
@@ -95,6 +96,7 @@ private:
     void   OnLeave(wxMouseEvent&);
     void   OnLeftUp(wxMouseEvent&);
     wxColour ToneColour(HudRow::Tone tone) const;
+    wxColour SegmentColour(int slot) const;   // HudSegment::Slot -> bar/swatch colour
 
     ThemeData m_theme;
     HudModel  m_model;
@@ -105,8 +107,9 @@ private:
     wxFont m_bold;
 
     // Layout (DIP-scaled pixels), computed by Measure().
-    int m_pad = 0, m_lineH = 0, m_gap = 0, m_barW = 0, m_barH = 0;
-    int m_labelW = 0, m_valueW = 0, m_width = 0;
+    int m_pad = 0, m_lineH = 0, m_gap = 0, m_barH = 0;
+    int m_labelW = 0, m_width = 0;
+    int m_swatch = 0, m_swatchW = 0;   // legend swatch size / its column width
     int m_sectionsH = 0;   // natural height of all sections (no padding/footer)
     int m_footerH   = 0;   // divider gap + footer line
     int m_scrollY   = 0;   // pixels scrolled into the sections

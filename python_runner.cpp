@@ -1480,12 +1480,11 @@ bool ResolveRunnableScriptPath(const std::string& requested,
 
             // Nested skill paths are the natural on-disk form
             // (Skills\runPod\scripts\runpod_ops.py) and the form models
-            // copy out of SKILL.md files, so accept it: remember the
-            // FIRST component as the pinned skill folder, resolve the
-            // LAST component through the normal skill-script search,
-            // then verify the resolved script actually lives under the
-            // pinned folder — keeping the lane selector's
-            // explicit-pinning promise intact.
+            // copy out of SKILL.md files, so accept it.  The qualified
+            // path is resolved inside the named Skill folder only
+            // (ProjectManager::ResolveQualifiedSkillScript): a same-named
+            // helper in another Skill can't make it ambiguous, and the
+            // lane selector's explicit-pinning promise holds.
             if (skillName.find(':') != std::string::npos) {
                 errorOut = "python_run_script Skills\\... does not accept "
                            "drive-letter paths. Use Skills\\<skill>\\<script>.py, "
@@ -1493,11 +1492,13 @@ bool ResolveRunnableScriptPath(const std::string& requested,
                 return false;
             }
             std::string pinnedSkillFolder;
+            std::string qualifiedDir;   // "<skill>\...\" when nested
             {
                 const size_t firstSep = skillName.find_first_of("\\/");
                 if (firstSep != std::string::npos) {
                     pinnedSkillFolder = skillName.substr(0, firstSep);
                     const size_t lastSep = skillName.find_last_of("\\/");
+                    qualifiedDir = skillName.substr(0, lastSep + 1);
                     skillName = skillName.substr(lastSep + 1);
                     size_t na = skillName.find_first_not_of(" \t\r\n");
                     if (pinnedSkillFolder.empty() || na == std::string::npos) {
@@ -1530,29 +1531,15 @@ bool ResolveRunnableScriptPath(const std::string& requested,
 
             SkillScriptInfo script;
             std::string globalError;
-            if (!ProjectManager::ResolveSkillScript(skillName, script, globalError)) {
+            const bool resolved = qualifiedDir.empty()
+                ? ProjectManager::ResolveSkillScript(skillName, script, globalError)
+                : ProjectManager::ResolveQualifiedSkillScript(
+                      qualifiedDir + skillName, script, globalError);
+            if (!resolved) {
                 errorOut = globalError.empty()
                     ? ("Python skill script not found: " + skillName)
                     : globalError;
                 return false;
-            }
-
-            // Nested-form pinning check: Skills\runPod\...\x.py must
-            // resolve into the runPod skill folder, not a same-named
-            // script that happens to live in another skill.
-            if (!pinnedSkillFolder.empty()) {
-                std::string resolvedLower = LbLowerAscii(script.path);
-                std::replace(resolvedLower.begin(), resolvedLower.end(), '/', '\\');
-                const std::string needle =
-                    "\\" + LbLowerAscii(pinnedSkillFolder) + "\\";
-                if (resolvedLower.find(needle) == std::string::npos) {
-                    errorOut = "Skill script " + skillName +
-                               " resolved outside the requested Skills\\" +
-                               pinnedSkillFolder + "\\ folder (found: " +
-                               script.path + "). Use the bare form Skills\\" +
-                               skillName + " or the script's absolute path.";
-                    return false;
-                }
             }
 
             pathOut = script.path;

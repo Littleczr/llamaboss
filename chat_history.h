@@ -169,10 +169,20 @@ public:
     // Exposed so the meter's amber state flips at exactly this point.
     static double ElisionBudgetFraction();
 
-    // Raw stored-history bytes (content plus a small per-message
-    // overhead); feeds EstimateNextRequestTokens.  O(total content
-    // bytes) — call at anchor-invalidation points, not per keystroke.
-    size_t EstimateHistoryBytes() const;
+    // Stored-history bytes as the wire will carry them, roughly:
+    // content with reasoning stripped, tool-call names/arguments, a small
+    // per-message overhead; Goal leftovers and empty placeholders
+    // skipped.  Messages [0, endIndex) only.  Feeds
+    // EstimateNextRequestTokens and RequestBreakdown::historyBytes.
+    // O(total content bytes), no copies -- call when the history
+    // revision changes, not per keystroke.
+    size_t EstimateHistoryBytes(size_t endIndex = (size_t)-1) const;
+
+    // EstimateHistoryBytes() of everything before the newest assistant
+    // message: the history the last reply was generated from.  Stands in
+    // for RequestBreakdown::historyBytes when a reopened chat's log is
+    // too old to have recorded it.
+    size_t EstimateHistoryBytesBeforeLastReply() const;
 
     // Number of tool-result bodies elided during the most recent
     // BuildChatRequestJson call.  0 when the last built request fit
@@ -226,13 +236,29 @@ public:
 
     // Context meter fallback (no exact usage anchor, e.g. right after a
     // chat is reopened): tokens the NEXT request is expected to occupy.
-    // Uses the measured bytes-per-token for `model` when known (seeded
-    // from ctx_calibration.tsv on load), else the fixed 3.0, and caps the
-    // stored-history bytes at the elision budget the next build will
-    // enforce; *wouldElide reports whether that cap applied.  Excludes
-    // system prompt and tool schema bytes, so it reads slightly low.
+    //
+    // `last` / `lastPromptTokens`: the newest request of this chat the
+    // caller knows (live, or read back from ctx_calibration.tsv) and the
+    // server's count for it.  When that request was for `model` and
+    // recorded its historyBytes, the estimate is its exact count plus the
+    // history added since (context_stats::AnchoredRequestTokens), with
+    // text priced as in that request (`textBytesPerToken`: measured on an
+    // image-free request, 0 unknown; only matters with images aboard).
+    //
+    // Otherwise: stored history plus the last request's system prompt,
+    // tool catalog and reasoning replay (FixedOverheadBytes; an empty
+    // `last` reads low by that much), at the measured whole-body
+    // bytes-per-token for `model` (seeded from ctx_calibration.tsv on
+    // load), else the fixed 3.0.
+    //
+    // Both are capped at the elision budget the next build will enforce;
+    // *wouldElide reports that cap, or (anchored) a last request that was
+    // already trimmed.
     size_t EstimateNextRequestTokens(const std::string& model, int contextTokens,
-                                     bool* wouldElide) const;
+                                     bool* wouldElide,
+                                     const RequestBreakdown& last,
+                                     long long lastPromptTokens,
+                                     double textBytesPerToken) const;
 
     // Model string of the most recent build (what the elision ratio is
     // keyed by).  The calibration log records this, so a seeded ratio is

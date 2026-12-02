@@ -1,6 +1,8 @@
 // model_downloader.cpp
 // Curated model catalog + HTTPS download dialog for LlamaBoss.
-// Models are sourced from bartowski on HuggingFace — no account required.
+// Models are sourced from HuggingFace — no account required.  The list
+// comes from llamaboss.com/catalog.json (cached) when available, else the
+// built-in kModels below; model_catalog.h holds the parser and trust rules.
 
 #include "model_downloader.h"
 #include "lb_ascii.h"
@@ -12,15 +14,32 @@
 // Poco HTTPS
 #include <Poco/Net/HTTPMessage.h>
 #include <Poco/Net/NetSSL.h>
+#include <Poco/Net/HTTPSClientSession.h>
+#include <Poco/Net/HTTPRequest.h>
+#include <Poco/Net/HTTPResponse.h>
+#include <Poco/URI.h>
+
+#include <Poco/Logger.h>
+
+#include <wx/ffile.h>
+#include <wx/filename.h>
+#include <wx/log.h>
+
+#include <thread>
 
 #include "ui_event_post.h"
 
 #include "lb_windows.h"
+#ifdef _WIN32
+#include <winhttp.h>
+#pragma comment(lib, "winhttp.lib")
+#endif
 
 // ── Events ──────────────────────────────────────────────────────
 wxDEFINE_EVENT(wxEVT_DOWNLOAD_PROGRESS, wxCommandEvent);
 wxDEFINE_EVENT(wxEVT_DOWNLOAD_COMPLETE, wxCommandEvent);
 wxDEFINE_EVENT(wxEVT_DOWNLOAD_ERROR,    wxCommandEvent);
+wxDEFINE_EVENT(wxEVT_CATALOG_REFRESHED, wxCommandEvent);
 
 // ── Forward declarations for file-scope helpers ─────────────────
 // Defined further down; declared up here so member functions that
@@ -130,6 +149,11 @@ void TintFlatMuted(wxButton* btn, const ThemeData& t)
 //
 //  Last verified against HuggingFace: 2026-09-24.  Sizes are the HF
 //  listing (decimal GB) and only drive the progress bar / UI text.
+//
+//  This is now the FALLBACK list.  The live list is the site's
+//  public/catalog.json (see "Remote catalog" below); update that to change
+//  what users see without a release, and copy it back here at release time
+//  so a fresh offline install shows the same models.
 // ═══════════════════════════════════════════════════════════════════
 const std::vector<DownloadableModel> ModelDownloaderDialog::kModels =
 {
@@ -217,6 +241,353 @@ const std::vector<DownloadableModel> ModelDownloaderDialog::kModels =
         "mmproj-google_gemma-4-31B-it-f16.gguf", "1.2 GB", 1'200'000'000LL
     },
 };
+
+// ═══════════════════════════════════════════════════════════════════
+//  Remote catalog (https://llamaboss.com/catalog.json)
+//
+//  Flow: the dialog shows LoadModelCatalog() at once (cached remote list,
+//  or the built-in one), then StartCatalogRefresh() fetches the site copy
+//  on a worker thread.  A fetched document that parses and validates is
+//  written to the cache and the dialog is told to re-read it; anything
+//  else (offline, HTTP error, bad JSON, every entry rejected) is dropped
+//  and the last good list stays.  The fetch never blocks the dialog and
+//  never removes a working list.  Every outcome is one line in
+//  llamaboss.log ("Model catalog: ..."), since nothing shows in the UI.
+//
+//  Transport: WinHTTP on Windows, Poco elsewhere.  Poco's OpenSSL check
+//  can't fetch a missing intermediate/cross-certificate the way Windows'
+//  own chain engine does (AIA), and llamaboss.com's Cloudflare chain
+//  (WE1 -> GTS Root R4) only validated on Windows through such a
+//  cross-sign -- the fetch silently failed on Cesar's PC while PowerShell
+//  and the WinHTTP update check (same host) worked.
+// ═══════════════════════════════════════════════════════════════════
+
+void SetModelCatalogAppVersion(const std::string& version)
+{
+    lb_model_catalog::SetAppVersion(version);
+}
+
+namespace {
+
+std::string CatalogCachePath()
+{
+    return ServerManager::GetDataDir() + std::string(1, wxFILE_SEP_PATH) +
+           "model_catalog.json";
+}
+
+// Whole small file into `out`.  False when missing, empty, too big or
+// unreadable.  Quiet: no wx log popups (may run on the worker thread).
+bool ReadCatalogFile(const std::string& pathUtf8, std::string& out)
+{
+    wxLogNull quiet;
+    const wxString p = wxString::FromUTF8(pathUtf8);
+    if (!wxFileExists(p)) return false;
+    wxFFile f(p, "rb");
+    if (!f.IsOpened()) return false;
+    const wxFileOffset len = f.Length();
+    if (len <= 0 ||
+        len > static_cast<wxFileOffset>(lb_model_catalog::kMaxBodyBytes))
+        return false;
+    out.assign(static_cast<size_t>(len), '\0');
+    return f.Read(&out[0], out.size()) == out.size();
+}
+
+// Temp file + rename, so a reader never sees a half-written cache.
+bool WriteCatalogFile(const std::string& pathUtf8, const std::string& body)
+{
+    wxLogNull quiet;
+    static std::atomic<unsigned long long> s_seq{0};
+    const wxString finalPath = wxString::FromUTF8(pathUtf8);
+    const wxString tmpPath = wxString::FromUTF8(
+        pathUtf8 + ".tmp." +
+        std::to_string(static_cast<unsigned long>(wxGetProcessId())) + "." +
+        std::to_string(++s_seq));
+
+    const wxString dir = wxFileName(finalPath).GetPath();
+    if (!dir.empty() && !wxDirExists(dir) &&
+        !wxFileName::Mkdir(dir, wxS_DIR_DEFAULT, wxPATH_MKDIR_FULL))
+        return false;
+
+    {
+        wxFFile f(tmpPath, "wb");
+        if (!f.IsOpened()) return false;
+        const bool wrote = f.Write(body.data(), body.size()) == body.size() &&
+                           f.Flush();
+        const bool closed = f.Close();
+        if (!wrote || !closed) {
+            wxRemoveFile(tmpPath);
+            return false;
+        }
+    }
+    if (!wxRenameFile(tmpPath, finalPath, true)) {
+        wxRemoveFile(tmpPath);
+        return false;
+    }
+    return true;
+}
+
+std::string CatalogUserAgent(const std::string& appVersion)
+{
+    return "LlamaBoss/" +
+           (appVersion.empty() ? std::string("unknown") : appVersion) +
+           " (model catalog)";
+}
+
+#ifdef _WIN32
+
+// Blocking GET of https://llamaboss.com/catalog.json via WinHTTP, the same
+// stack as the update check: Windows validates the certificate (and fetches
+// any missing intermediate itself).  Redirects are refused outright so the
+// body can only come from llamaboss.com.  Worker thread.
+bool FetchCatalogBody(const std::string& appVersion, std::string& body,
+                      std::string& error)
+{
+    struct Handle {
+        HINTERNET h = nullptr;
+        ~Handle() { if (h) WinHttpCloseHandle(h); }
+    };
+    auto widen = [](const std::string& a) { return std::wstring(a.begin(), a.end()); };
+    auto fail = [&error](const char* what) {
+        error = std::string(what) + " (WinHTTP error " +
+                std::to_string(static_cast<unsigned long>(::GetLastError())) + ")";
+        return false;
+    };
+
+    body.clear();
+    const std::wstring ua   = widen(CatalogUserAgent(appVersion));
+    const std::wstring host = widen(lb_model_catalog::kHost);
+    const std::wstring path = widen(lb_model_catalog::kPath);
+
+    Handle session, connect, request;
+    session.h = WinHttpOpen(ua.c_str(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                            WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!session.h) return fail("could not start WinHTTP");
+    WinHttpSetTimeouts(session.h, 8000, 8000, 8000, 8000);
+
+    connect.h = WinHttpConnect(session.h, host.c_str(),
+                               INTERNET_DEFAULT_HTTPS_PORT, 0);
+    if (!connect.h) return fail("could not connect");
+
+    request.h = WinHttpOpenRequest(connect.h, L"GET", path.c_str(), nullptr,
+                                   WINHTTP_NO_REFERER,
+                                   WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                   WINHTTP_FLAG_SECURE);
+    if (!request.h) return fail("could not create the request");
+
+    DWORD noRedirects = WINHTTP_DISABLE_REDIRECTS;
+    WinHttpSetOption(request.h, WINHTTP_OPTION_DISABLE_FEATURE,
+                     &noRedirects, sizeof(noRedirects));
+
+    const wchar_t* headers =
+        L"Accept: application/json\r\nCache-Control: no-cache\r\n";
+    if (!WinHttpSendRequest(request.h, headers, static_cast<DWORD>(-1L),
+                            WINHTTP_NO_REQUEST_DATA, 0, 0, 0))
+        return fail("request failed (offline or TLS error)");
+    if (!WinHttpReceiveResponse(request.h, nullptr))
+        return fail("no response");
+
+    DWORD status = 0, statusSize = sizeof(status);
+    if (!WinHttpQueryHeaders(request.h,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSize,
+            WINHTTP_NO_HEADER_INDEX))
+        return fail("could not read the status");
+    if (status != 200) {
+        error = "HTTP " + std::to_string(static_cast<unsigned long>(status));
+        return false;
+    }
+
+    for (;;) {
+        DWORD avail = 0;
+        if (!WinHttpQueryDataAvailable(request.h, &avail))
+            return fail("read failed");
+        if (avail == 0) break;
+        std::vector<char> buf(avail);
+        DWORD got = 0;
+        if (!WinHttpReadData(request.h, buf.data(), avail, &got))
+            return fail("read failed");
+        body.append(buf.data(), got);
+        if (body.size() > lb_model_catalog::kMaxBodyBytes) {
+            error = "response larger than " +
+                    std::to_string(lb_model_catalog::kMaxBodyBytes) + " bytes";
+            return false;
+        }
+    }
+    if (body.empty()) { error = "empty response"; return false; }
+    return true;
+}
+
+#else  // !_WIN32
+
+bool IsCatalogHost(const std::string& host)
+{
+    const std::string h = lb_model_catalog::Lower(host);
+    return h == lb_model_catalog::kHost ||
+           h == std::string("www.") + lb_model_catalog::kHost;
+}
+
+// Blocking GET of the site catalog via Poco.  HTTPS only, llamaboss.com (or
+// www.) only, at most 3 redirects, body capped at kMaxBodyBytes.
+bool FetchCatalogBody(const std::string& appVersion, std::string& body,
+                      std::string& error)
+{
+    lb::EnsureSSLInitialized();
+    // With certificate checks switched off (LLAMABOSS_INSECURE_TLS) the
+    // response can't be trusted, so keep whatever list is already there.
+    if (!lb::SSLVerificationEnabled()) {
+        error = "TLS verification is off (LLAMABOSS_INSECURE_TLS)";
+        return false;
+    }
+
+    std::string host = lb_model_catalog::kHost;
+    std::string path = lb_model_catalog::kPath;
+
+    for (int hop = 0; hop <= 3; ++hop) {
+        Poco::Net::HTTPSClientSession sess(host, 443);
+        sess.setTimeout(Poco::Timespan(8, 0));
+
+        Poco::Net::HTTPRequest req(Poco::Net::HTTPRequest::HTTP_GET, path,
+                                   Poco::Net::HTTPMessage::HTTP_1_1);
+        req.set("User-Agent", CatalogUserAgent(appVersion));
+        req.set("Accept", "application/json");
+        req.set("Cache-Control", "no-cache");
+        sess.sendRequest(req);
+
+        Poco::Net::HTTPResponse resp;
+        std::istream& in = sess.receiveResponse(resp);
+        const int status = resp.getStatus();
+
+        if (status == 301 || status == 302 || status == 303 ||
+            status == 307 || status == 308) {
+            if (!resp.has("Location")) { error = "redirect without Location"; return false; }
+            Poco::URI next("https://" + host + path);
+            next.resolve(resp.get("Location"));
+            if (next.getScheme() != "https" || !IsCatalogHost(next.getHost()) ||
+                (next.getPort() != 0 && next.getPort() != 443)) {
+                error = "refused redirect to " + next.toString();
+                return false;
+            }
+            host = next.getHost();
+            path = next.getPathAndQuery();
+            if (path.empty()) path = "/";
+            continue;
+        }
+        if (status != 200) { error = "HTTP " + std::to_string(status); return false; }
+
+        if (resp.hasContentLength() &&
+            resp.getContentLength64() >
+                static_cast<Poco::Int64>(lb_model_catalog::kMaxBodyBytes)) {
+            error = "response too large";
+            return false;
+        }
+
+        body.clear();
+        char buf[16384];
+        for (;;) {
+            in.read(buf, sizeof(buf));
+            const std::streamsize n = in.gcount();
+            if (n > 0) {
+                body.append(buf, static_cast<size_t>(n));
+                if (body.size() > lb_model_catalog::kMaxBodyBytes) {
+                    error = "response too large";
+                    return false;
+                }
+            }
+            if (n <= 0 || !in) break;
+        }
+        if (in.bad()) { error = "read failed"; return false; }
+        if (resp.hasContentLength() &&
+            static_cast<Poco::Int64>(body.size()) != resp.getContentLength64()) {
+            error = "truncated response";
+            return false;
+        }
+        if (body.empty()) { error = "empty response"; return false; }
+        return true;
+    }
+    error = "too many redirects";
+    return false;
+}
+
+#endif // _WIN32
+
+// Fire-and-forget refresh.  Posts wxEVT_CATALOG_REFRESHED to `handler`
+// only when the cache now holds a different, valid catalog.  Paths and the
+// version are resolved on the UI thread and passed in.
+void StartCatalogRefresh(wxEvtHandler* handler,
+                         std::weak_ptr<std::atomic<bool>> aliveToken,
+                         std::string cachePath,
+                         std::string appVersion)
+{
+    try {
+        std::thread([handler, aliveToken, cachePath, appVersion]() {
+            Poco::Logger& log = Poco::Logger::get("LlamaBoss");
+            try {
+                std::string body, error;
+                if (!FetchCatalogBody(appVersion, body, error)) {
+                    log.warning("Model catalog: fetch failed: " + error +
+                                "; keeping the current list");
+                    return;
+                }
+
+                // Validate before caching: a broken site file must never
+                // replace a good cache.
+                const lb_model_catalog::ParseResult parsed =
+                    lb_model_catalog::Parse(body, appVersion);
+                for (size_t i = 0; i < parsed.warnings.size() && i < 5; ++i)
+                    log.warning("Model catalog: skipped " + parsed.warnings[i]);
+                if (!parsed.ok) {
+                    log.warning("Model catalog: site file rejected (" +
+                                parsed.error + "); keeping the current list");
+                    return;
+                }
+
+                std::string summary = std::to_string(parsed.models.size()) + " models";
+                if (parsed.hiddenForVersion > 0)
+                    summary += ", " + std::to_string(parsed.hiddenForVersion) +
+                               " need a newer app";
+
+                std::string cached;
+                if (ReadCatalogFile(cachePath, cached) && cached == body) {
+                    log.information("Model catalog: up to date (" + summary + ")");
+                    return;
+                }
+                if (!WriteCatalogFile(cachePath, body)) {
+                    log.warning("Model catalog: could not save " + cachePath);
+                    return;
+                }
+                log.information("Model catalog: saved new list (" + summary + ")");
+
+                LbQueueEventIfAlive(handler, aliveToken,
+                                    new wxCommandEvent(wxEVT_CATALOG_REFRESHED));
+            }
+            catch (const Poco::Exception& ex) {
+                log.warning("Model catalog: fetch failed: " + ex.displayText());
+            }
+            catch (const std::exception& ex) {
+                log.warning(std::string("Model catalog: fetch failed: ") + ex.what());
+            }
+            catch (...) {
+                log.warning("Model catalog: fetch failed (unknown error)");
+            }
+        }).detach();
+    }
+    catch (const std::system_error&) {
+        // Could not start a thread; the dialog simply keeps its list.
+    }
+}
+
+} // namespace
+
+std::vector<DownloadableModel> LoadModelCatalog()
+{
+    std::string body;
+    if (ReadCatalogFile(CatalogCachePath(), body)) {
+        lb_model_catalog::ParseResult r =
+            lb_model_catalog::Parse(body, lb_model_catalog::GetAppVersion());
+        if (r.ok) return r.models;
+    }
+    return ModelDownloaderDialog::kModels;
+}
 
 // ═══════════════════════════════════════════════════════════════════
 //  SSL
@@ -477,7 +848,10 @@ wxThread::ExitCode DownloadThread::Entry()
                 Poco::Net::HTTPMessage::HTTP_1_1);
             req.set("User-Agent", "LlamaBoss/1.0");
             req.set("Accept",     "*/*");
-            req.set("Host",       uri.getHost());
+            // No manual Host header: Poco fills it from the session,
+            // port-qualified when the port isn't 443.  Setting it here
+            // dropped the port, which broke a redirect to a host on a
+            // non-standard port.
             sess->sendRequest(req);
 
             Poco::Net::HTTPResponse resp;
@@ -883,21 +1257,10 @@ ModelDownloaderDialog::ModelDownloaderDialog(wxWindow* parent,
     , m_firstRunMode(firstRunMode)
     , m_autoCloseTimer(this)
 {
-    // Build display order: starter first in first-run mode, catalog order
-    // otherwise. m_rows is still indexed by catalog position, so existing
-    // event handlers (OnDownloadClicked, OnDownloadComplete, etc.) work
-    // unchanged — only the visual order of rows differs.
-    m_displayOrder.reserve(kModels.size());
-    if (m_firstRunMode) {
-        // Starter(s) first, preserving relative order within each group.
-        for (size_t i = 0; i < kModels.size(); ++i)
-            if (kModels[i].firstRunStarter) m_displayOrder.push_back(i);
-        for (size_t i = 0; i < kModels.size(); ++i)
-            if (!kModels[i].firstRunStarter) m_displayOrder.push_back(i);
-    } else {
-        for (size_t i = 0; i < kModels.size(); ++i)
-            m_displayOrder.push_back(i);
-    }
+    // Show the cached site catalog (or the built-in list) right away; the
+    // refresh below may swap in a newer one a moment later.
+    m_models = LoadModelCatalog();
+    BuildDisplayOrder();
 
     BuildUI();
     CentreOnParent();
@@ -905,9 +1268,33 @@ ModelDownloaderDialog::ModelDownloaderDialog(wxWindow* parent,
     Bind(wxEVT_DOWNLOAD_PROGRESS, &ModelDownloaderDialog::OnDownloadProgress, this);
     Bind(wxEVT_DOWNLOAD_COMPLETE, &ModelDownloaderDialog::OnDownloadComplete, this);
     Bind(wxEVT_DOWNLOAD_ERROR,    &ModelDownloaderDialog::OnDownloadError,    this);
+    Bind(wxEVT_CATALOG_REFRESHED, &ModelDownloaderDialog::OnCatalogRefreshed, this);
     Bind(wxEVT_CLOSE_WINDOW,      &ModelDownloaderDialog::OnClose,            this);
     Bind(wxEVT_TIMER,             &ModelDownloaderDialog::OnAutoCloseTimer,   this,
          m_autoCloseTimer.GetId());
+
+    StartCatalogRefresh(this, m_handlerAlive, CatalogCachePath(),
+                        lb_model_catalog::GetAppVersion());
+}
+
+void ModelDownloaderDialog::BuildDisplayOrder()
+{
+    // Starter first in first-run mode, catalog order otherwise. m_rows is
+    // still indexed by catalog position, so the event handlers
+    // (OnDownloadClicked, OnDownloadComplete, etc.) work unchanged — only
+    // the visual order of rows differs.
+    m_displayOrder.clear();
+    m_displayOrder.reserve(m_models.size());
+    if (m_firstRunMode) {
+        // Starter(s) first, preserving relative order within each group.
+        for (size_t i = 0; i < m_models.size(); ++i)
+            if (m_models[i].firstRunStarter) m_displayOrder.push_back(i);
+        for (size_t i = 0; i < m_models.size(); ++i)
+            if (!m_models[i].firstRunStarter) m_displayOrder.push_back(i);
+    } else {
+        for (size_t i = 0; i < m_models.size(); ++i)
+            m_displayOrder.push_back(i);
+    }
 }
 
 ModelDownloaderDialog::~ModelDownloaderDialog()
@@ -985,28 +1372,7 @@ void ModelDownloaderDialog::BuildUI()
         wxDefaultPosition, wxDefaultSize, wxVSCROLL | wxBORDER_NONE);
     m_scroll->SetScrollRate(0, 14);
     m_scroll->SetBackgroundColour(dialogSurface);
-
-    auto* listSizer = new wxBoxSizer(wxVERTICAL);
-    m_rows.resize(kModels.size());
-
-    // Iterate m_displayOrder, not the catalog directly. In first-run mode
-    // this floats the starter model to the top while preserving m_rows'
-    // indexing by catalog position (so click handlers stay correct).
-    for (size_t pos = 0; pos < m_displayOrder.size(); ++pos) {
-        size_t catalogIdx = m_displayOrder[pos];
-        BuildModelRow(listSizer, catalogIdx, kModels[catalogIdx]);
-        // Thin separator between rows (not after the last one)
-        if (pos + 1 < m_displayOrder.size()) {
-            auto* rowSep = new wxPanel(m_scroll, wxID_ANY,
-                wxDefaultPosition, wxSize(-1,1));
-            rowSep->SetBackgroundColour(border);
-            listSizer->Add(rowSep, 0, wxEXPAND);
-        }
-    }
-    listSizer->AddSpacer(8);
-
-    m_scroll->SetSizer(listSizer);
-    m_scroll->FitInside();
+    PopulateList();
     outer->Add(m_scroll, 1, wxEXPAND);
 
     // Bottom separator
@@ -1028,6 +1394,56 @@ void ModelDownloaderDialog::BuildUI()
     outer->Add(btnPanel, 0, wxEXPAND);
 
     SetSizer(outer);
+}
+
+void ModelDownloaderDialog::PopulateList()
+{
+    const wxColour border = m_theme ? m_theme->borderSubtle : wxColour(200,200,200);
+
+    // Rebuilding (a newer catalog arrived) starts from an empty list.
+    // DestroyChildren detaches each row from the old sizer as it goes;
+    // SetSizer(..., true) then deletes the emptied old sizer.
+    m_scroll->Freeze();
+    m_scroll->DestroyChildren();
+    m_rows.clear();
+    m_rows.resize(m_models.size());
+
+    auto* listSizer = new wxBoxSizer(wxVERTICAL);
+
+    // Iterate m_displayOrder, not the catalog directly. In first-run mode
+    // this floats the starter model to the top while preserving m_rows'
+    // indexing by catalog position (so click handlers stay correct).
+    for (size_t pos = 0; pos < m_displayOrder.size(); ++pos) {
+        size_t catalogIdx = m_displayOrder[pos];
+        BuildModelRow(listSizer, catalogIdx, m_models[catalogIdx]);
+        // Thin separator between rows (not after the last one)
+        if (pos + 1 < m_displayOrder.size()) {
+            auto* rowSep = new wxPanel(m_scroll, wxID_ANY,
+                wxDefaultPosition, wxSize(-1,1));
+            rowSep->SetBackgroundColour(border);
+            listSizer->Add(rowSep, 0, wxEXPAND);
+        }
+    }
+    listSizer->AddSpacer(8);
+
+    m_scroll->SetSizer(listSizer, true);
+    m_scroll->FitInside();
+    m_scroll->Thaw();
+}
+
+void ModelDownloaderDialog::OnCatalogRefreshed(wxCommandEvent&)
+{
+    // A download owns the row indices (m_activeRow, the chained projector
+    // stage).  Leave the list alone; the next open shows the new catalog.
+    if (m_activeRow >= 0) return;
+
+    std::vector<DownloadableModel> fresh = LoadModelCatalog();
+    if (lb_model_catalog::SameList(fresh, m_models)) return;
+
+    m_models = std::move(fresh);
+    BuildDisplayOrder();
+    PopulateList();
+    Layout();
 }
 
 void ModelDownloaderDialog::BuildModelRow(wxSizer* listSizer,
@@ -1239,7 +1655,7 @@ void ModelDownloaderDialog::OnDownloadClicked(size_t idx)
         return;
     }
 
-    const DownloadableModel& model = kModels[idx];
+    const DownloadableModel& model = m_models[idx];
 
     // Weights already on disk and only the projector missing (a failed
     // or cancelled vision stage, now or in an earlier session): resume
@@ -1295,7 +1711,7 @@ void ModelDownloaderDialog::OnDownloadClicked(size_t idx)
 
 bool ModelDownloaderDialog::StartMmprojStage(size_t idx)
 {
-    const DownloadableModel& model = kModels[idx];
+    const DownloadableModel& model = m_models[idx];
 
     m_downloadingMmproj = true;
     m_cancelFlag = std::make_shared<std::atomic<bool>>(false);
@@ -1353,7 +1769,7 @@ void ModelDownloaderDialog::OnCancelClicked()
 
     row.downloading = false;
     row.gauge->Hide();
-    row.statusLabel->SetLabel(wxString::FromUTF8(kModels[idx].description));
+    row.statusLabel->SetLabel(wxString::FromUTF8(m_models[idx].description));
     row.statusLabel->SetForegroundColour(t.textMuted);
     row.actionBtn->SetLabel("Download");
     row.actionBtn->Enable(true);
@@ -1405,7 +1821,7 @@ void ModelDownloaderDialog::OnDownloadComplete(wxCommandEvent& ev)
     // releasing the active-row lock. The user sees one continuous flow:
     // "Downloading weights 4.2 GB / 7.8 GB" → "Downloading vision 0.4 GB / 0.8 GB"
     // → "Downloaded successfully". They never type the word "mmproj".
-    const DownloadableModel& model = kModels[idx];
+    const DownloadableModel& model = m_models[idx];
     const bool needsMmproj = !m_downloadingMmproj && !model.mmprojFilename.empty();
 
     if (needsMmproj) {
@@ -1434,7 +1850,7 @@ void ModelDownloaderDialog::OnDownloadComplete(wxCommandEvent& ev)
     // caller kicks off model load. Outside first-run mode the user
     // dismisses the dialog manually.
     if (m_firstRunMode) {
-        m_downloadedPath = BuildDestPath(kModels[idx]);
+        m_downloadedPath = BuildDestPath(m_models[idx]);
         m_autoCloseTimer.StartOnce(1000);
     }
 }

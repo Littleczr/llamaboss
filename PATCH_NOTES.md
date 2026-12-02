@@ -1,3 +1,36 @@
+# LlamaBoss 0.1.30 - Patch Notes
+
+## Highlights
+
+- **See what fills your context.** A new breakdown shows how the context window is being used, along with reply statistics.
+- **A model list that can update between releases.** Download Models gets its list from llamaboss.com, saves it locally, and falls back to the built-in list offline.
+
+## Models and downloads
+
+- The models documentation shows the website catalog and explains that it can change without an app update.
+- Downloads recognize an existing file of the same size. When a same-named file differs, you can keep both or replace it; a failed replacement keeps the old copy.
+- When you download a projector or draft model, LlamaBoss helps put it with the model that uses it.
+- Local-model tool support is checked more reliably; failed or timed-out checks are not saved as a verdict.
+
+## Agent and chat
+
+- Partial replies cut short by a provider remain visible, but their incomplete tool calls are not run. Reasoning-only agent replies get a retry.
+- Prompt-cache reuse is more reliable across turns, and tool-step messages specify which turn they belong to.
+- Context estimates and accounting for reasoning text are more accurate, including when a saved chat is reopened.
+
+## Documents, Skills and tools
+
+- Word text extraction handles content controls, nested tables and merged cells more consistently. ZIP extraction preserves empty folders.
+- Persistent Python handles more code that relies on the session being the main module.
+- Folder-qualified Skill and workflow scripts resolve within the named folder. Skill ZIP exports protect an existing destination if the export fails.
+- Web-page saves and Skill files work better with non-ASCII characters in Windows user names.
+
+## Reliability and diagnostics
+
+- Benchmark results report when not all runs could be saved.
+- Update checks compare pre-release versions more accurately.
+- Exported metrics calculate average cost using only requests that report a cost; token count rounding is also corrected.
+
 # LlamaBoss 0.1.29 - Patch Notes
 
 ## Safety

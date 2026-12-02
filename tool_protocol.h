@@ -18,38 +18,53 @@
 //
 //   1. GET /props        — fetch the chat templates the server has
 //                          compiled from the active model.  If this
-//                          fails (network/parse), conclude XML.
+//                          fails, the server is gone or hung: use XML
+//                          for this session and do NOT cache.
 //
 //   2. Heuristic scan    — search both chat_template strings for
 //                          tool markers ("tool_call", "tool_calls",
-//                          "<|python_tag|>", etc.).  No markers =>
-//                          XML; we don't even attempt the smoke
-//                          test.
+//                          "<|python_tag|>", etc.).  Logged only: new
+//                          template families use their own tokens, so
+//                          a miss never decides the protocol.
 //
 //   3. Smoke test        — POST a real /v1/chat/completions request
 //                          with a one-tool toolset (the no-side-
 //                          effect `pwd` tool) and tool_choice
 //                          required.  If the response contains a
 //                          well-formed tool_calls array naming
-//                          `pwd`, native is confirmed.  Anything
-//                          else (text-only response, error, wrong
-//                          shape) => XML.
+//                          `pwd`, native is confirmed.  Any other
+//                          answer (text-only response, HTTP error,
+//                          wrong shape) => XML, cached.  No answer at
+//                          all (connection refused/reset) or no answer
+//                          within 60 s => XML for this session only,
+//                          not cached.
 //
-// The result is cached per (model, mmproj) pair only for --jinja-enabled
-// server sessions, so a no-jinja fallback can never poison the native/XML
-// cache for later successful --jinja launches.  See
-// LoadCachedProtocol / SaveProtocolToCache below.
+// The result is cached per (model file, mmproj file, llama-server
+// binary) -- each identified by path AND size AND modified time -- only
+// for --jinja-enabled server sessions, and only when the server gave a
+// real answer to the probe.  Replacing a .gguf in place (Manage Models
+// "Replace") or updating the bundled llama.cpp therefore re-probes
+// instead of reusing a verdict about different files.  Neither a probe
+// that got no answer (server stopped mid-probe) nor one that timed out
+// (a slow model, or a slot busy with another request) is cached: both
+// say nothing about tool support.
 //
-// All steps are blocking HTTP — the probe MUST run on a background
-// thread (ProtocolProbeWorker) and post wxEVT_TOOL_PROTOCOL_DETECTED
-// to the UI thread when complete.
+// One probe per server launch: every window showing a conversation on
+// this model calls KickOffToolProtocolDetection, but only the first
+// starts a worker; the rest join it and receive the same result.  Before
+// this, N windows fired N smoke tests at llama-server's single slot,
+// where the later ones could time out waiting in line.
+//
+// The cache is written on the UI thread only (CommitProtocolCacheEntry,
+// called from the frame's result handler): wxFileConfig is not safe to
+// use from a worker while UI-thread code rewrites the same file.
 //
 #pragma once
 
 #include <wx/event.h>
-#include <wx/thread.h>
 
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include <string>
 
@@ -66,12 +81,20 @@ const char* ToolProtocolName(ToolProtocol p);
 // ─── Result struct ──────────────────────────────────────────────
 // Carried on the wxThreadEvent posted to the UI when the probe
 // finishes.  `cacheHit == true` when no work was done because a
-// fresh cache entry already covered this (model, mmproj).
+// fresh cache entry already covered this (model, mmproj, server).
 struct ProtocolDetectionResult {
     ToolProtocol protocol = ToolProtocol::Unknown;
     bool         cacheHit = false;
     std::string  modelPath;   // echoed so the UI can ignore stale results
     std::string  reason;      // one-line diagnostic for the log
+
+    // Cache write the UI thread should make (CommitProtocolCacheEntry).
+    // Empty key = nothing to save (cache hit, no answer, timeout, ...).
+    // Every window that receives the result carries the same pair;
+    // cacheCommitted makes sure only the first one writes the file.
+    std::string  cacheKey;
+    std::string  cacheValue;
+    std::shared_ptr<std::atomic<bool>> cacheCommitted;
 };
 
 // ─── Detection event ────────────────────────────────────────────
@@ -79,64 +102,32 @@ wxDECLARE_EVENT(wxEVT_TOOL_PROTOCOL_DETECTED, wxThreadEvent);
 
 // ─── Cache (wxFileConfig-backed, persistent across launches) ───
 //
-// Key:   SHA-1 hex of "<modelPath>\n<mmprojPath>"  (mmprojPath may
-//        be empty for text-only models).  Stable across runs as
-//        long as the model file isn't moved.
-// Value: a single string in the format
-//          "v2|<protocol>|<unix_seconds_when_detected>"
-//        where <protocol> is "native" or "xml".  The leading schema
-//        token lets future bumps invalidate older entries without a
-//        manual cache wipe.
+// Section [ToolCapabilities] of the LlamaBoss config file.
+// Key:   SHA-1 hex of a schema tag plus the normalized paths, sizes
+//        and modified times of the model, the mmproj (may be absent)
+//        and the llama-server binary that ran the probe.
+// Value: "v5|<protocol>|<unix_seconds_when_detected>", <protocol> is
+//        "native" or "xml".  Entries older than 30 days, or written
+//        under an older schema, are misses and are pruned on the next
+//        write.
 //
-// Both functions are thread-safe in the sense that wxFileConfig is
-// process-singleton-friendly; they may be called from the worker
-// thread.
-
-bool LoadCachedProtocol(const std::string& modelPath,
-                        const std::string& mmprojPath,
-                        ToolProtocol&      out);
-
-void SaveProtocolToCache(const std::string& modelPath,
-                         const std::string& mmprojPath,
-                         ToolProtocol       protocol);
-
-// ─── Worker thread ──────────────────────────────────────────────
-// Spawns, runs the three-step probe, posts wxEVT_TOOL_PROTOCOL_DETECTED
-// to `handler`, and self-deletes (wxTHREAD_DETACHED).  `aliveToken`
-// guards the post so a frame closing during probe doesn't see a
-// dangling event.
-class ProtocolProbeWorker : public wxThread
-{
-public:
-    ProtocolProbeWorker(wxEvtHandler* handler,
-                        std::weak_ptr<std::atomic<bool>> aliveToken,
-                        std::string baseUrl,
-                        std::string modelPath,
-                        std::string mmprojPath);
-
-protected:
-    ExitCode Entry() override;
-
-private:
-    wxEvtHandler*                    m_handler;
-    std::weak_ptr<std::atomic<bool>> m_aliveToken;
-    std::string                      m_baseUrl;
-    std::string                      m_modelPath;
-    std::string                      m_mmprojPath;
-
-    bool SafePost(wxThreadEvent* ev);
-};
+// UI THREAD ONLY.  Saves the result's cache entry once (no-op when the
+// result carries none or another window already saved it).
+void CommitProtocolCacheEntry(const ProtocolDetectionResult& result);
 
 // ─── Convenience: kick off detection ────────────────────────────
-// Call from MyFrame::OnServerReady.  Reads the cache first; if a
-// fresh entry covers (modelPath, mmprojPath), posts an immediate
-// cacheHit=true event without spawning a thread.  Otherwise spawns
-// a ProtocolProbeWorker.  Returns true if a probe was started or a
-// cached event was posted.
+// Call from MyFrame::OnServerReady (UI thread).  Reads the cache first;
+// if a fresh entry covers this (model, mmproj, server binary), posts an
+// immediate cacheHit=true event without spawning a thread.  Otherwise
+// joins the probe already running for this server launch, or starts
+// one.  Returns true if a probe was started or joined, or a result was
+// posted.
 bool KickOffToolProtocolDetection(
     wxEvtHandler*                    handler,
     std::weak_ptr<std::atomic<bool>> aliveToken,
     const std::string&               baseUrl,
     const std::string&               modelPath,
     const std::string&               mmprojPath,
-    bool                             serverJinjaEnabled);
+    bool                             serverJinjaEnabled,
+    std::uint32_t                    serverLaunchGeneration,
+    const std::string&               serverBinaryPath);

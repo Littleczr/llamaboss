@@ -70,7 +70,9 @@ private:
     void        OnComplete(wxCommandEvent& e);
     void        OnError(wxCommandEvent& e);
     void        Finish(const std::string& note);
-    void        AppendTsv(const bench::Run& run);
+    // Appends one row; true only when the row was written, flushed and
+    // the file closed without error (m_tsvError holds the reason if not).
+    bool        AppendTsv(const bench::Run& run);
 
     Callbacks   m_cb;
     Setup       m_setup;
@@ -80,6 +82,8 @@ private:
     std::vector<bench::Run> m_runs;
     std::string   m_prompt;
     std::string   m_tsvPath;
+    int           m_tsvRowsSaved = 0;   // rows confirmed on disk
+    std::string   m_tsvError;           // first write failure, if any
     std::string   m_startedAt;
     unsigned long m_genId   = 0;
     bool          m_running = false;

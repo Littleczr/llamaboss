@@ -133,7 +133,8 @@ struct TurnStats
         char buf[32];
         if (n < 0) return "?";
         if (n < 1000) std::snprintf(buf, sizeof(buf), "%ld", n);
-        else if (n < 1000000) std::snprintf(buf, sizeof(buf), "%.1fk", n / 1000.0);
+        // 999,950+ would round to "1000.0k"; show it as "1.00M" instead.
+        else if (n < 999950) std::snprintf(buf, sizeof(buf), "%.1fk", n / 1000.0);
         else std::snprintf(buf, sizeof(buf), "%.2fM", n / 1000000.0);
         return buf;
     }

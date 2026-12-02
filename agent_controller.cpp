@@ -29,6 +29,7 @@
 #include "tool_call_elision.h"  // copied-elision-marker guard
 #include "lb_sha256.h"          // standalone-write repeat key
 #include "announced_step.h"     // announced-next-step-without-a-call detector
+#include "completion_outcome.h" // reasoning-only replies count as empty
 
 #include "lb_windows.h"
 
@@ -1791,13 +1792,17 @@ bool AgentController::DispatchAndContinue(const ToolInvocation& inv)
             m_consecutiveMalformed >= 2 &&
             m_consecutiveMalformed < kMaxMalformedPerTurn) {
             // The corrective instruction has to name the protocol the
-            // model is actually speaking.  toolCallId is populated only
-            // for native tool calls (empty on the XML path), so it is
-            // the discriminator already threaded to this point.  Telling
-            // a native caller to emit a literal </tool_call> tag is
-            // guidance it cannot act on, and inviting it to hand-write
-            // XML mid-turn is worse than saying nothing.
-            const bool nativeProtocolCall = !inv.toolCallId.empty();
+            // model is actually speaking: the protocol of the request that
+            // produced this reply (m_requestProtocol, see SetRequestProtocol).
+            // toolCallId is NOT a usable signal here: a native call with
+            // invalid argument JSON has its id cleared on purpose so the
+            // malformed sidecar is never persisted, which used to send
+            // native models XML repair instructions.  Telling a native
+            // caller to emit a literal </tool_call> tag is guidance it
+            // cannot act on, and inviting it to hand-write XML mid-turn is
+            // worse than saying nothing.
+            const bool nativeProtocolCall =
+                (m_requestProtocol == ToolProtocol::Native);
             r.errorBody +=
                 "\nThis is malformed tool call " +
                 std::to_string(m_consecutiveMalformed) + " of " +
@@ -2295,15 +2300,22 @@ void AgentController::FeedResultOnly(const ToolInvocationResult& rIn,
     // Step-budget trailer (model-facing only).  Only counted, actually
     // dispatched tool results consume the hard cap; approval denials and
     // malformed-call coaching are recovery/control messages, not tool work.
+    //
+    // The trailer is stored with the result and replayed unchanged in
+    // later turns (ChatHistory no longer strips it: rewriting old tool
+    // results broke every provider's prompt cache at each new user
+    // message).  So the wording names its scope -- "this turn" -- and an
+    // old "nearly used up" line reads as history, not as the budget of
+    // whatever turn is current when it is replayed.
     if (countTowardIterationCap) {
         const int stepsUsed = m_iterationsUsed + 1;   // this result inclusive
         const int remaining = m_maxToolSteps - stepsUsed;
         formatted += "\n\n[agent tool step " + std::to_string(stepsUsed) +
-                     " of " + std::to_string(m_maxToolSteps) + "]";
+                     " of " + std::to_string(m_maxToolSteps) + " this turn]";
         if (remaining <= 2 && remaining > 0) {
-            formatted += " Budget nearly exhausted: answer from the evidence "
-                         "you already have unless one final tool call is "
-                         "essential to complete the user's request.";
+            formatted += " Tool steps for this turn are nearly used up: answer "
+                         "from the evidence you already have unless one final "
+                         "tool call is essential to complete the user's request.";
         }
     }
 
@@ -2409,8 +2421,24 @@ bool AgentController::HandleAssistantComplete(const std::string& fullResponse,
     const bool replyFollowsAnnouncedRecovery = m_lastRequestWasAnnouncedRecovery;
     m_lastRequestWasAnnouncedRecovery = false;
 
+    // Reasoning is not an answer: a reply that is only <think>...</think>
+    // (the worker closes reasoning that ran straight to end-of-stream) has
+    // nothing the user can read and nothing that reaches the wire.  It is
+    // an empty completion and gets the bounded recovery below, instead of
+    // ending the loop as if it were a final answer.  Two exceptions keep
+    // their own, more specific handling: a complete call written inside
+    // leaked reasoning (announced-step recovery names it), and anything the
+    // XML parser would still read as a call or a malformed call.
+    const bool reasoningOnlyReply =
+        toolCallsJson.empty() &&
+        lb_completion::IsReasoningOnly(fullResponse) &&
+        !lb_announced_step::HasCallInsideLeakedReasoning(fullResponse) &&
+        (m_requestProtocol == ToolProtocol::Native || [&] {
+            const ParsedAssistantResponse p = ParseAssistantResponse(fullResponse);
+            return !p.hasInvocation && p.malformed.empty();
+        }());
     const bool hasVisibleAssistantText =
-        fullResponse.find_first_not_of(" \t\r\n") != std::string::npos;
+        lb_completion::HasAnyText(fullResponse) && !reasoningOnlyReply;
 
     // A provider can occasionally end a follow-up stream cleanly but
     // supply neither content nor tool_calls. Treating that as a normal
@@ -2423,11 +2451,18 @@ bool AgentController::HandleAssistantComplete(const std::string& fullResponse,
         if (m_history->HasAssistantPlaceholder())
             m_history->RemoveLastAssistantMessage();
 
+        // A reasoning-only reply stays in history (and on screen) as
+        // evidence: HasAssistantPlaceholder() is false for it, and the
+        // request builder drops a thinking-only assistant turn from the
+        // wire, so the retry request is the same as for a blank reply.
         ++m_consecutiveEmptyAssistant;
         if (m_consecutiveEmptyAssistant <= kMaxEmptyAssistantRetries) {
             m_nextRequestSystemNudge =
                 "EMPTY ASSISTANT RESPONSE RECOVERY: The immediately previous "
-                "agent continuation completed with no prose and no tool call. "
+                "agent continuation completed with no prose and no tool call" +
+                std::string(reasoningOnlyReply
+                    ? " (it contained only reasoning, which the user cannot see). "
+                    : ". ") +
                 "Continue the user's original task now. If the task is "
                 "complete, provide a concise final answer; otherwise call the "
                 "next necessary tool. Do not return another empty response.";
@@ -2437,8 +2472,12 @@ bool AgentController::HandleAssistantComplete(const std::string& fullResponse,
 
         EndLoop(
             AgentEndReason::StreamError,
-            "Agent stopped: the model returned an empty response twice in a "
-            "row. Send `continue` to resume from the completed tool result.");
+            reasoningOnlyReply
+            ? "Agent stopped: the model replied with reasoning only and no "
+              "answer or tool call twice in a row. Send `continue` to resume "
+              "from the completed tool result."
+            : "Agent stopped: the model returned an empty response twice in a "
+              "row. Send `continue` to resume from the completed tool result.");
         return false;
     }
 

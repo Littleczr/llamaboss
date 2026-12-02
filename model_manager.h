@@ -80,6 +80,13 @@ private:
     void CancelUrlDownload();
     bool ConfirmLeaveDuringDownload();   // true = OK to close
     void SelectModelPath(const std::string& path);
+    // Companion links (mmproj / draft) in casual mode: asks which model
+    // the file belongs to.  False (status set) when the user cancels or
+    // there is no model to attach it to.
+    bool ChooseCompanionDestination(const std::string& filename,
+                                    std::string& destPath,
+                                    std::string& selectPath,
+                                    wxString& ownerLabel);
 
     wxListCtrl*   m_modelList     = nullptr;
     wxButton*     m_refreshButton = nullptr;  // solid accent
@@ -101,6 +108,13 @@ private:
     long        m_downloadGeneration = 0;   // stale-download guard (DownloadThread stamps it)
     std::string m_pendingFilename;
     std::string m_pendingDestPath;
+    // A file with the same name already on disk (empty if none).  A name
+    // match alone is not proof it is the same file: OnProbeDone compares
+    // sizes and asks when they differ.
+    std::string m_pendingExistingPath;
+    std::string m_pendingSelectPath;    // list row to select when done
+    wxString    m_pendingOwnerLabel;    // companion: bundle it was saved into
+    bool        m_pendingCompanion = false;
     // Bundle folder this dialog created for the current link download
     // (empty if it already existed).  Removed again if the download
     // fails and leaves it empty.  A cancelled download's folder can't be

@@ -27,6 +27,21 @@ wxColour Mix(const wxColour& a, const wxColour& b, double t)
     return wxColour(ch(a.Red(), b.Red()), ch(a.Green(), b.Green()), ch(a.Blue(), b.Blue()));
 }
 
+// "Filled by" segment colours, indexed by HudSegment::Slot (System ..
+// Images).  A fixed colour per part, never per rank, so a part keeps its
+// colour as others come and go.  Two steps of the same seven hues: one for
+// dark panel surfaces, one for light ones.  Neighbouring pairs were
+// checked for colour-blind separation on every theme's dialog surface;
+// keep the order if a hue is ever swapped.
+const wxColour kSegDark[]  = { wxColour(0x39, 0x87, 0xe5), wxColour(0xd9, 0x59, 0x26),
+                               wxColour(0x19, 0x9e, 0x70), wxColour(0xc9, 0x85, 0x00),
+                               wxColour(0xd5, 0x51, 0x81), wxColour(0x00, 0x83, 0x00),
+                               wxColour(0x90, 0x85, 0xe9) };
+const wxColour kSegLight[] = { wxColour(0x2a, 0x78, 0xd6), wxColour(0xeb, 0x68, 0x34),
+                               wxColour(0x1b, 0xaf, 0x7a), wxColour(0xed, 0xa1, 0x00),
+                               wxColour(0xe8, 0x7b, 0xa4), wxColour(0x00, 0x83, 0x00),
+                               wxColour(0x62, 0x50, 0xd6) };
+
 } // namespace
 
 ContextHud::ContextHud(wxWindow* parent, const ThemeData& theme, HudModel model,
@@ -124,6 +139,18 @@ wxColour ContextHud::ToneColour(HudRow::Tone tone) const
     }
 }
 
+wxColour ContextHud::SegmentColour(int slot) const
+{
+    const wxColour& bg = m_theme.bgDialogSurface;
+    // Not part of the last request: neutral, so the coloured parts read
+    // as "what was sent" and these as "added since".
+    if (slot == HudSegment::Latest) return Mix(bg, m_theme.textMuted, 0.80);
+    if (slot == HudSegment::Draft)  return Mix(bg, m_theme.textMuted, 0.42);
+    if (slot < 0 || slot > HudSegment::Images) return m_theme.textMuted;
+    const int lum = (bg.Red() * 299 + bg.Green() * 587 + bg.Blue() * 114) / 1000;
+    return lum < 128 ? kSegDark[slot] : kSegLight[slot];
+}
+
 wxSize ContextHud::Measure()
 {
     wxClientDC dc(this);
@@ -131,16 +158,18 @@ wxSize ContextHud::Measure()
 
     m_pad   = FromDIP(14);
     m_gap   = FromDIP(14);
-    m_barW  = FromDIP(96);
     const bool retro = m_theme.name == "retro-hi-fi";
     m_barH  = FromDIP(retro ? 10 : 6);
     m_lineH = dc.GetCharHeight() + FromDIP(5);
 
-    // Column widths: labels, then values of rows that carry a bar (the
-    // bar column starts after them).  Bar-less rows may run past it.
+    // Legend rows ("Filled by") carry a colour swatch before the label;
+    // a square of the font's cap size plus a gap.
+    m_swatch  = std::max(FromDIP(8), dc.GetCharHeight() * 5 / 8);
+    m_swatchW = m_swatch + FromDIP(8);
+
+    // Label column width (swatch included), then the widest full row.
     m_labelW = 0;
-    m_valueW = 0;
-    int longest = 0;   // widest bar-less row / title line
+    int longest = 0;   // widest row / title line
     for (const HudSection& s : m_model.sections) {
         dc.SetFont(m_bold);
         int title = dc.GetTextExtent(U8(s.title)).x;
@@ -151,17 +180,13 @@ wxSize ContextHud::Measure()
 
         for (const HudRow& r : s.rows)
             if (!r.label.empty())
-                m_labelW = std::max(m_labelW, dc.GetTextExtent(U8(r.label)).x);
+                m_labelW = std::max(m_labelW, dc.GetTextExtent(U8(r.label)).x +
+                                              (r.swatch >= 0 ? m_swatchW : 0));
     }
     for (const HudSection& s : m_model.sections) {
         for (const HudRow& r : s.rows) {
-            const int vw = dc.GetTextExtent(U8(r.value)).x;
-            if (r.bar >= 0) {
-                m_valueW = std::max(m_valueW, vw);
-            } else {
-                const int lead = r.label.empty() ? 0 : m_labelW + m_gap;
-                longest = std::max(longest, lead + vw);
-            }
+            const int lead = r.label.empty() ? 0 : m_labelW + m_gap;
+            longest = std::max(longest, lead + dc.GetTextExtent(U8(r.value)).x);
         }
     }
 
@@ -169,8 +194,7 @@ wxSize ContextHud::Measure()
     for (const Button& b : m_buttons)
         buttons += dc.GetTextExtent(b.label).x + m_gap + (retro ? FromDIP(16) : 0);
 
-    const int barred = m_labelW + m_gap + m_valueW + m_gap + m_barW;
-    const int inner  = std::max({ barred, longest, buttons, FromDIP(360) });
+    const int inner  = std::max({ longest, buttons, FromDIP(360) });
     m_width = inner + 2 * m_pad;
 
     int sh = 0;
@@ -178,7 +202,8 @@ wxSize ContextHud::Measure()
         const HudSection& s = m_model.sections[i];
         if (i > 0) sh += FromDIP(10);                   // divider band
         sh += m_lineH;                                   // title
-        if (s.headerBar >= 0) sh += m_barH + FromDIP(8);
+        if (s.headerBar >= 0)     sh += m_barH + FromDIP(8);
+        if (!s.segments.empty())  sh += m_barH + FromDIP(8);
         sh += m_lineH * static_cast<int>(s.rows.size());
     }
     m_sectionsH = sh;
@@ -298,7 +323,6 @@ void ContextHud::OnPaint(wxPaintEvent&)
     const int left  = m_pad;
     const int right = sz.x - m_pad;
     const int valueX = left + m_labelW + m_gap;
-    const int barX   = valueX + m_valueW + m_gap;
     const wxColour track = Mix(m_theme.bgDialogSurface, m_theme.textMuted, 0.18);
 
     // maxW <= 0 means "no limit".  Text wider than the room it has (a
@@ -347,10 +371,6 @@ void ContextHud::OnPaint(wxPaintEvent&)
     const int viewH   = SectionsViewHeight(sz.y);
     const bool overflow = m_sectionsH > viewH;
     ClampScroll(sz.y);
-    // Bars need a little room; on a width-capped panel they may not fit.
-    const int barRoom = right - barX;
-    const bool drawBars = barRoom >= FromDIP(24);
-
     dc.SetClippingRegion(0, viewTop, sz.x, viewH);
     int y = viewTop - m_scrollY;
     for (size_t i = 0; i < m_model.sections.size(); ++i) {
@@ -379,27 +399,63 @@ void ContextHud::OnPaint(wxPaintEvent&)
 
         if (s.headerBar >= 0) {
             bar(left, y + FromDIP(2), right - left, s.headerBar, ToneColour(s.headerTone));
-            if (retro && s.headerMarker >= 0 && s.headerMarker <= 1 && right > left) {
+            // Threshold tick (where old tool output starts being trimmed),
+            // overhanging the bar so it reads against fill and track alike.
+            if (s.headerMarker >= 0 && s.headerMarker <= 1 && right > left) {
                 const int markerX = left + static_cast<int>((right - left - 1) * s.headerMarker);
-                dc.SetPen(wxPen(m_theme.mdCode, std::max(1, FromDIP(1))));
+                dc.SetPen(wxPen(retro ? m_theme.mdCode : m_theme.textMuted,
+                                std::max(1, FromDIP(1))));
                 dc.DrawLine(markerX, y, markerX, y + m_barH + FromDIP(4));
+            }
+            y += m_barH + FromDIP(8);
+        }
+
+        // Stacked bar: the parts side by side across the full width, in
+        // model order, with a sliver of surface between neighbours.  A part
+        // too small for its share still gets a visible sliver; the widest
+        // one gives up the difference so the bar never overflows.
+        if (!s.segments.empty()) {
+            const int w   = right - left;
+            const int gap = std::max(1, FromDIP(2));
+            const int n   = static_cast<int>(s.segments.size());
+            const int minW = std::max(2, FromDIP(3));
+            std::vector<int> widths(n, 0);
+            const int room = w - gap * (n - 1);
+            if (room >= n * minW) {
+                int used = 0, widest = 0;
+                for (int k = 0; k < n; ++k) {
+                    const double f = std::min(1.0, std::max(0.0, s.segments[k].frac));
+                    widths[k] = std::max(minW, static_cast<int>(room * f + 0.5));
+                    used += widths[k];
+                    if (widths[k] > widths[widest]) widest = k;
+                }
+                widths[widest] = std::max(minW, widths[widest] - (used - room));
+                dc.SetPen(*wxTRANSPARENT_PEN);
+                int sx = left;
+                for (int k = 0; k < n; ++k) {
+                    dc.SetBrush(wxBrush(SegmentColour(s.segments[k].slot)));
+                    dc.DrawRectangle(sx, y + FromDIP(2), widths[k], m_barH);
+                    sx += widths[k] + gap;
+                }
             }
             y += m_barH + FromDIP(8);
         }
 
         for (const HudRow& r : s.rows) {
             const wxColour vc = ToneColour(r.tone);
-            // Barred rows keep their value inside the value column (when
-            // the bar is drawn); bar-less rows may run to the right edge.
-            const int valueRoom = (r.bar >= 0 && drawBars)
-                ? std::min(m_valueW, right - valueX) : right - valueX;
+            // Legend rows: a swatch in the part's bar colour, then the
+            // label in ordinary text colour (the swatch carries identity).
+            int labelX = left;
+            if (r.swatch >= 0) {
+                dc.SetPen(*wxTRANSPARENT_PEN);
+                dc.SetBrush(wxBrush(SegmentColour(r.swatch)));
+                dc.DrawRectangle(left, y + (m_lineH - m_swatch) / 2, m_swatch, m_swatch);
+                labelX += m_swatchW;
+            }
             if (!r.label.empty())
-                text(U8(r.label), left, y, m_theme.textMuted,
-                     std::max(1, std::min(m_labelW, right - left)));
-            text(U8(r.value), valueX, y, vc, std::max(1, valueRoom));
-            if (r.bar >= 0 && drawBars)
-                bar(barX, y + (m_lineH - m_barH) / 2, barRoom, r.bar,
-                    LbInteractiveAccent(m_theme));
+                text(U8(r.label), labelX, y, m_theme.textMuted,
+                     std::max(1, std::min(m_labelW - (labelX - left), right - labelX)));
+            text(U8(r.value), valueX, y, vc, std::max(1, right - valueX));
             y += m_lineH;
         }
     }

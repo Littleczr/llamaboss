@@ -75,7 +75,9 @@
 #include "lb_hover_tile.h"
 #include "lb_scroll_rail.h"
 #include "model_switcher.h"
+#include "model_downloader.h"   // SetModelCatalogAppVersion (catalog minAppVersion)
 #include "path_safety.h"      // SameModelPath for queued-send matching
+#include "completion_outcome.h"  // cut-off replies (finish_reason length / content_filter)
 #include "conversation_controller.h"
 #include "project_context_builder.h"
 #include "tool_result_controller.h"
@@ -90,7 +92,7 @@
 #include "chat_folders.h"
 
 // ─── Application version ─────────────────────────────────────
-static const char* LLAMABOSS_VERSION = "0.1.29";
+static const char* LLAMABOSS_VERSION = "0.1.30";
 
 // Native menu command ids. Keep above wxID_HIGHEST to avoid collisions
 // with stock wxWidgets commands.
@@ -311,6 +313,10 @@ public:
         , m_agentModeEnabled(false)
 
     {
+        // Before anything can open the Download Models dialog (first-run
+        // onboarding runs during startup): catalog entries may require a
+        // minimum app version.
+        SetModelCatalogAppVersion(LLAMABOSS_VERSION);
         InitializeCoreServices();
         BindMenuCommands();
         BuildMainLayout();
@@ -1077,10 +1083,13 @@ private:
                         rev >= m_ctxAnchorRevision;
                     if (!sameTranscript) {
                         InvalidateContextAnchor();
-                        // A loaded chat brings back its reply stats so
-                        // the HUD's "Last reply" / "This chat" aren't
-                        // blank until the next reply.
+                        // A loaded chat brings back its reply stats and
+                        // its last request's makeup so the HUD isn't
+                        // blank until the next reply.  The makeup also
+                        // feeds the fallback estimate, hence the re-price.
                         RestoreTurnStatsFromLog();
+                        RestoreRequestBreakdownFromLog();
+                        RepriceFallbackEstimate();
                     }
                 }
                 RefreshContextMeter();
@@ -1739,6 +1748,13 @@ private:
     // per-section split always pairs with that reply's exact prompt count.
     std::vector<TurnStats> m_chatTurnStats;
     RequestBreakdown       m_lastRequestBreakdown;
+    long long              m_lastRequestPromptTokens = -1;    // server count for that request
+    bool                   m_lastRequestFromLog      = false; // read back from ctx_calibration.tsv
+    // Text bytes per prompt token of this chat's newest image-free request
+    // (and the model it was for).  Prices text next to an image, where
+    // the exact count can't be split (context_stats::PriceTextParts).
+    double                 m_textBytesPerToken       = 0;
+    std::string            m_textBytesPerTokenModel;
     ContextHud*            m_contextHud = nullptr;
     // Windows only: re-checks every 250 ms whether the panel should be
     // visible (see SyncContextHudVisibility).
@@ -3126,12 +3142,24 @@ private:
         // any normal chat UI finalization runs.
         // A hidden Skill draft must not reach the save path when the
         // worker cut it short, even if its partial text looks valid.
-        const bool interruptedTurn =
+        // Interrupted = stopped by the repetition guard, or cut off by the
+        // provider (finish_reason "length" / "content_filter").  Either
+        // way the text is unfinished: keep and show it, never act on it.
+        const bool repetitionStop =
             payload && payload->Stats().stoppedForRepetition;
+        const std::string finishReason =
+            payload ? payload->Stats().finishReason : std::string();
+        const lb_completion::StopKind cutOffKind =
+            lb_completion::ClassifyFinishReason(finishReason);
+        const bool cutOffStop =
+            !repetitionStop && cutOffKind != lb_completion::StopKind::Finished;
+        const bool interruptedTurn = repetitionStop || cutOffStop;
         if (interruptedTurn) {
             if (m_skillDraftController->ConsumeAssistantError(
-                    "Stopped this reply: the model kept repeating the same text. "
-                    "The interrupted Skill draft was not saved.")) return;
+                    repetitionStop
+                    ? std::string("Stopped this reply: the model kept repeating the same text. "
+                                  "The interrupted Skill draft was not saved.")
+                    : lb_completion::SkillDraftStopNotice(cutOffKind))) return;
         }
         else if (m_skillDraftController->ConsumeAssistantComplete(fullResponse)) return;
 
@@ -3174,8 +3202,23 @@ private:
                       "Send your message again or rephrase it; if it keeps "
                       "happening with this model, try /think off.");
             }
-            if (m_chatHistory)
-                m_lastRequestBreakdown = m_chatHistory->GetLastBuildBreakdown();
+            else if (cutOffStop && !m_agentController->IsActive()) {
+                // In an agent loop the controller's status card (below)
+                // carries the reason, and is stored with the transcript.
+                m_chatDisplay->DisplaySystemNotice(
+                    lb_completion::ChatStopNotice(cutOffKind, finishReason));
+            }
+            if (m_chatHistory) {
+                m_lastRequestBreakdown    = m_chatHistory->GetLastBuildBreakdown();
+                m_lastRequestPromptTokens = m_lastTurnStats.promptTokens;
+                m_lastRequestFromLog      = false;
+                const RequestBreakdown& b = m_lastRequestBreakdown;
+                const size_t text = b.TextBytes() + b.replayBytes;
+                if (b.imageCount == 0 && text > 0 && m_lastRequestPromptTokens > 0) {
+                    m_textBytesPerToken      = (double)text / (double)m_lastRequestPromptTokens;
+                    m_textBytesPerTokenModel = b.model;
+                }
+            }
             if (!m_lastTurnStats.empty()) {
                 if (m_chatTurnStats.size() >= 1000)
                     m_chatTurnStats.erase(m_chatTurnStats.begin());
@@ -3197,9 +3240,10 @@ private:
             imageDataUrls = payload->TakeImageDataUrls();
         }
 
-        // Repetition-guard stop (repetition_guard.h): the reply was cut
-        // off by LlamaBoss, not finished by the model.  Treat it as an
-        // interrupted turn -- keep the partial text, but never act on it.
+        // Repetition-guard stop (repetition_guard.h) or provider cut-off
+        // (finish_reason length / content_filter): the reply was not
+        // finished by the model.  Treat it as an interrupted turn -- keep
+        // the partial text, but never act on it.
         // ChatWorkerThread already drops native tool calls from such a
         // reply; clearing here as well keeps the invariant local, and the
         // agent routing below ends the loop instead of letting the
@@ -3281,7 +3325,10 @@ private:
             // filter, end the loop (StreamError reason -- the notice
             // above is the user-facing message), then finalize below.
             ResetAgentToolStreamFilter();
-            m_agentController->HandleAssistantError("repetition loop");
+            m_agentController->HandleAssistantError(
+                repetitionStop
+                ? std::string("repetition loop")
+                : lb_completion::AgentStopReason(cutOffKind, finishReason));
         }
         else if (m_agentController->IsActive()) {
             // Structured tool_calls were extracted above before UI
@@ -5012,7 +5059,11 @@ private:
                     "Reminder state could not be saved. It may appear again after restart.");
             }
         }
-        reminderStore.EndPresentation();
+        // Release the gate only when THIS tick claimed a reminder.  The
+        // timer keeps firing inside the dialog's modal loop (and in every
+        // other window); an empty tick that released it let the next due
+        // reminder stack a second dialog on top of the first.
+        if (!due.empty()) reminderStore.EndPresentation();
     }
 
 
@@ -5522,7 +5573,18 @@ private:
         }
 
         if (change != ModelServiceChange::Sync) {
-            InvalidateContextAnchor();
+            // Every window gets every service change.  The local server's
+            // lifecycle (load / ready / error / eject) cannot change the
+            // tokenizer of a conversation pinned to a remote model, so that
+            // window keeps its exact anchor.  Reply stats always stay: the
+            // chat itself did not change (see InvalidateContextAnchor).
+            const bool localLifecycle =
+                change == ModelServiceChange::LoadingLocal ||
+                change == ModelServiceChange::ReadyLocal ||
+                change == ModelServiceChange::ErrorLocal ||
+                change == ModelServiceChange::Stopped;
+            if (!localLifecycle || m_modelSwitcher->SessionUsesLocalServer())
+                InvalidateContextAnchor(/*keepReplyStats*/ true);
             RefreshContextMeter();
         }
 
@@ -5607,7 +5669,8 @@ private:
         // and therefore a different tokenizer; an exact anchor priced by
         // the previous model no longer describes this one.  Fall back to
         // the byte heuristic until the first completed turn re-anchors.
-        InvalidateContextAnchor();
+        // Same chat, so its reply stats stay for the HUD.
+        InvalidateContextAnchor(/*keepReplyStats*/ true);
         RefreshContextMeter();
 
         // ModelService captured the runtime --jinja state before clearing
@@ -5638,7 +5701,8 @@ private:
         if (!modelPath.empty() && !baseUrl.empty()) {
             if (!KickOffToolProtocolDetection(
                     this, m_alive, baseUrl, modelPath, mmprojPath,
-                    serverJinjaEnabled)) {
+                    serverJinjaEnabled, currentGeneration,
+                    m_modelService->Server().GetCurrentServerBinary())) {
                 // The probe never started.  Leaving _activeProtocol at
                 // Unknown would fail silently: the request builder gets
                 // no protocol, the tooltip never updates, and tool
@@ -5696,24 +5760,37 @@ private:
     void OnToolProtocolDetected(wxThreadEvent& event)
     {
         if (m_isClosing) return;
-        if (!_protocolChip) return;
 
         ProtocolDetectionResult r = event.GetPayload<ProtocolDetectionResult>();
 
-        // Stale-result guard: if the user switched models between
-        // probe kickoff and result, the modelPath on the event
-        // won't match the currently-loaded model.  Drop it.
-        if (r.modelPath != m_modelService->Server().GetLoadedModel()) {
-            return;
-        }
+        // Save the probe's verdict (UI thread -- the worker never touches
+        // wxFileConfig).  Done before the stale check on purpose: the key
+        // was fixed at kickoff from the exact model/mmproj/server files
+        // that were probed, so the verdict is valid even if this window
+        // has moved on.  A no-op for cache hits, timeouts and no-answer
+        // probes, and for every window after the first to receive it.
+        CommitProtocolCacheEntry(r);
+
+        // Stale-result guard: if the user switched models (or ejected)
+        // between probe kickoff and result, the modelPath on the event
+        // won't match the currently-loaded model.  Log the verdict
+        // before dropping -- otherwise a cached verdict appears later as
+        // a "cache hit" with no record of how it was decided.
+        const bool stale =
+            r.modelPath != m_modelService->Server().GetLoadedModel();
 
         if (auto* logger = m_appState->GetLogger()) {
             std::string line = std::string("Tool protocol detected: ") +
                 ToolProtocolName(r.protocol) +
                 (r.cacheHit ? " (cache hit)" : "") +
                 " - " + r.reason;
+            if (stale)
+                line += " [stale result for " + r.modelPath + ", ignored]";
             logger->information(line);
         }
+
+        if (stale) return;
+        if (!_protocolChip) return;
 
         // Cache the result for the request builder.  The agent
         // controller reads this via the getActiveProtocol callback when
@@ -5746,15 +5823,34 @@ private:
     // Drop the exact anchor and re-price the fallback estimate from the
     // (now-current) history.  Call whenever the conversation identity or
     // the tokenizer changes: New Chat, conversation load, model switch.
-    void InvalidateContextAnchor()
+    //
+    // keepReplyStats: the conversation is the same one (model load, eject,
+    // switch) and only the tokenizer-priced anchor is stale.  The HUD's
+    // "Last reply" / "This chat" rows and the last request's makeup are
+    // this chat's history -- each turn records its own model -- so they
+    // stay.  Only a different conversation clears them.
+    void InvalidateContextAnchor(bool keepReplyStats = false)
     {
-        m_lastTurnStats             = TurnStats{};
-        m_chatTurnStats.clear();
-        m_lastRequestBreakdown      = RequestBreakdown{};
+        if (!keepReplyStats) {
+            m_lastTurnStats         = TurnStats{};
+            m_chatTurnStats.clear();
+            m_lastRequestBreakdown  = RequestBreakdown{};
+            m_lastRequestPromptTokens = -1;
+            m_lastRequestFromLog      = false;
+            m_textBytesPerToken       = 0;
+            m_textBytesPerTokenModel.clear();
+        }
         m_ctxAnchorPromptTokens     = -1;
         m_ctxAnchorCompletionTokens = 0;
         m_ctxAnchorExact            = false;
         m_ctxAnchorRevision         = 0;
+        RepriceFallbackEstimate();
+    }
+
+    // Price the no-anchor estimate from the current history (and the
+    // last known request makeup, see FallbackContextEstimate).
+    void RepriceFallbackEstimate()
+    {
         m_ctxHistoryEstimateTokens  = m_chatHistory
             ? FallbackContextEstimate(*m_chatHistory, CurrentContextWindow(),
                                       &m_ctxFallbackWouldElide)
@@ -5790,8 +5886,11 @@ private:
             ((double)(est - promptTokens) * 100.0) / (double)promptTokens;
 
         try {
+            // UTF-8 chat folder: widen like LogTurnStats does.  The narrow
+            // overload reads it in the ANSI code page, so a non-ASCII user
+            // name meant this log was never written.
             const std::filesystem::path p =
-                std::filesystem::path(dir) / "ctx_calibration.tsv";
+                std::filesystem::path(path_safety::Utf8ToWide(dir)) / L"ctx_calibration.tsv";
 
             // Request-makeup columns follow `elided` (read by "Export
             // with metrics...").  New columns go at the END so the
@@ -5804,8 +5903,12 @@ private:
                 "\tbytes_per_token\test_error_pct\telided"
                 "\targs_elided\tsystem_bytes\ttools_bytes\tuser_bytes"
                 "\tassistant_bytes\ttool_result_bytes\timage_bytes"
-                "\treasoning_replay_bytes\tprefix_hash\tcache_control";
-            const std::string pathKey = p.string();
+                "\treasoning_replay_bytes\tprefix_hash\tcache_control"
+                "\timage_count\thistory_bytes";
+            // u8string: string() converts to the ANSI code page and throws
+            // for characters it can't map, which the catch below would turn
+            // into "never logged" again.
+            const std::string pathKey = p.u8string();
             if (pathKey != m_ctxCalibHeaderCheckedPath ||
                 !std::filesystem::exists(p)) {
                 std::string lastHeader;
@@ -5857,7 +5960,12 @@ private:
             snprintf(prefixHex, sizeof(prefixHex), "%08x",
                      static_cast<unsigned>(b.prefixHash));
             f << (b.prefixHash ? prefixHex : "") << '\t'
-              << (b.cacheControl ? "1" : "0")
+              << (b.cacheControl ? "1" : "0") << '\t'
+              // How many images rode the request (the HUD's "2 images"
+              // after a reopen) and the meter's measure of the history it
+              // was built from (the reopened-chat estimate's anchor).
+              << b.imageCount   << '\t'
+              << b.historyBytes
               << '\n';
         } catch (...) {
             // best-effort only
@@ -5884,6 +5992,42 @@ private:
         } catch (...) {
             m_chatTurnStats.clear();
             m_lastTurnStats = TurnStats{};
+        }
+    }
+
+    // Reload the last request's makeup from the current chat's
+    // ctx_calibration.tsv, so a reopened chat shows what fills its window
+    // (and the fallback estimate can count the system prompt and tool
+    // catalog) before the next request is built.  Nothing usable in the
+    // log leaves the breakdown empty, as before.
+    void RestoreRequestBreakdownFromLog()
+    {
+        if (!m_chatHistory || !m_chatHistory->HasFilePath()) return;
+        const std::string dir = ChatHistory::GetChatFolder(m_chatHistory->GetFilePath());
+        if (dir.empty()) return;
+        try {
+            const std::filesystem::path p =
+                std::filesystem::path(path_safety::Utf8ToWide(dir)) / L"ctx_calibration.tsv";
+            std::ifstream f(p, std::ios::binary);
+            if (!f) return;
+            std::ostringstream ss;
+            ss << f.rdbuf();
+            const context_stats::CalibrationRow row =
+                context_stats::ParseLastCalibrationRow(ss.str());
+            if (!row.ok) return;
+            m_lastRequestBreakdown    = row.request;
+            m_lastRequestPromptTokens = row.promptTokens;
+            m_lastRequestFromLog      = true;
+            m_textBytesPerToken       = row.textBytesPerToken;
+            m_textBytesPerTokenModel  = row.textBytesPerToken > 0 ? row.model : std::string();
+            // Logs written before the history_bytes column: the last
+            // logged request is the one the newest reply answered, so
+            // its history is everything before that reply.
+            if (m_lastRequestBreakdown.historyBytes == 0)
+                m_lastRequestBreakdown.historyBytes =
+                    m_chatHistory->EstimateHistoryBytesBeforeLastReply();
+        } catch (...) {
+            // best-effort only
         }
     }
 
@@ -5962,18 +6106,32 @@ private:
     }
 
     // Meter fallback when no exact usage anchor exists (endpoint sends no
-    // usage, or the chat was just reopened).  A flat bytes-per-token
-    // guess badly overstates long reopened chats, so this uses the
-    // measured bytes-per-token for the conversation model (seeded from
-    // ctx_calibration.tsv on load), capped at the elision budget the
-    // next request will enforce; *wouldElide drives "·elided".
+    // usage, or the chat was just reopened).  With the last request this
+    // chat sent (live, or read back from ctx_calibration.tsv) counted by
+    // the server for the same model, the estimate is that count plus the
+    // history added since; otherwise stored history plus that request's
+    // system prompt / tool catalog / replay at the measured bytes per
+    // token.  Capped at the elision budget the next request will
+    // enforce; *wouldElide drives "·elided".  See
+    // ChatHistory::EstimateNextRequestTokens.
     long long FallbackContextEstimate(const ChatHistory& h, int window,
                                       bool* wouldElide) const
     {
         const std::string model = m_modelSwitcher
             ? m_modelSwitcher->GetConversationModelForSave()
             : (m_appState ? m_appState->GetModel() : std::string());
-        return (long long)h.EstimateNextRequestTokens(model, window, wouldElide);
+        return (long long)h.EstimateNextRequestTokens(
+            model, window, wouldElide, m_lastRequestBreakdown,
+            m_lastRequestPromptTokens, TextBytesPerTokenForLastRequest());
+    }
+
+    // m_textBytesPerToken when it was measured for the same model as the
+    // last request, else 0 (unknown).
+    double TextBytesPerTokenForLastRequest() const
+    {
+        return (m_textBytesPerToken > 0 &&
+                m_textBytesPerTokenModel == m_lastRequestBreakdown.model)
+            ? m_textBytesPerToken : 0.0;
     }
 
     struct ContextUsage {
@@ -6043,8 +6201,13 @@ private:
         in.ctxBaseExact    = u.baseExact;
         in.draftTokens     = u.draft;
         in.elisionFraction = ChatHistory::ElisionBudgetFraction();
+        // Same estimate the meter uses for its "elided" tag before the
+        // first exact report (e.g. right after a chat is reopened).
+        in.wouldElide      = !u.baseExact && m_ctxFallbackWouldElide;
         in.request         = m_lastRequestBreakdown;
-        in.requestPromptTokens = m_lastTurnStats.promptTokens;
+        in.requestPromptTokens = m_lastRequestPromptTokens;
+        in.requestFromLog  = m_lastRequestFromLog;
+        in.textBytesPerToken = TextBytesPerTokenForLastRequest();
         // The HUD reads model identity from the recorded turn, never from
         // the current model pill or the app-global active target.
         in.last            = m_lastTurnStats;

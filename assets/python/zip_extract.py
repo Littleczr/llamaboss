@@ -110,6 +110,7 @@ def main():
     executable_entries = []
     declared_total = 0
     file_entries = []
+    dir_entries = []
     try:
         with zipfile.ZipFile(target, 'r') as zf:
             infos = zf.infolist()
@@ -124,10 +125,14 @@ def main():
                 if is_encrypted(info):
                     encrypted_entries.append(name)
                     continue
-                if info.is_dir():
-                    continue
                 if safe_target(dest_root, name) is None:
                     refusals.append({'name': name, 'reason': 'path escapes extraction root'})
+                    continue
+                if info.is_dir():
+                    # Explicit directory entries are created too, so an
+                    # empty input/ or output/ folder in a template or
+                    # project archive survives extraction.
+                    dir_entries.append(info)
                     continue
                 declared_total += info.file_size
                 if info.compress_size > 0:
@@ -157,6 +162,14 @@ def main():
             dest_root.mkdir(parents=True, exist_ok=True)
             written_total = 0
             extracted = []
+            dirs_created = 0
+            for info in dir_entries:
+                dtgt = safe_target(dest_root, info.filename)
+                if dtgt is None:   # paranoia; pass 1 already checked
+                    fail('Internal: path check failed during extraction. Partial output may exist.',
+                         str(target), 13)
+                dtgt.mkdir(parents=True, exist_ok=True)
+                dirs_created += 1
             for info in file_entries:
                 tgt = safe_target(dest_root, info.filename)
                 if tgt is None:   # paranoia; pass 1 already checked
@@ -185,15 +198,19 @@ def main():
                                  'output remains in the destination folder.', str(target), 15,
                                  destination=str(dest_root), entry=info.filename)
                         dst.write(chunk)
-                extracted.append({'name': info.filename, 'bytes': entry_written})
+                # 'path' is the file actually written: the validated target,
+                # not the raw member name (which may use '\\' separators or a
+                # leading '/', and would then point somewhere else).
+                extracted.append({'name': info.filename, 'path': str(tgt),
+                                  'bytes': entry_written})
     except zipfile.BadZipFile as ex:
         fail('Corrupt or unreadable ZIP: ' + str(ex), str(target), 6)
     except Exception as ex:
         fail('Could not extract ZIP: ' + str(ex), str(target), 6)
 
     image_exts = ('.png', '.jpg', '.jpeg', '.gif', '.bmp', '.webp')
-    image_files = [str(dest_root / e['name']) for e in extracted
-                   if e['name'].lower().endswith(image_exts)]
+    image_files = [e['path'] for e in extracted
+                   if e['path'].lower().endswith(image_exts)]
 
     result = {
         'ok': True,
@@ -201,6 +218,7 @@ def main():
         'input_path': str(target),
         'destination': str(dest_root),
         'extracted_count': len(extracted),
+        'directories_created': dirs_created,
         'total_bytes_written': written_total,
         'executable_entries': executable_entries,
         'note': 'Extraction confined to the destination folder. All entry paths were '

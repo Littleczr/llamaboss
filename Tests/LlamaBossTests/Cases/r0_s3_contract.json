@@ -39,14 +39,14 @@
       },
       "expect": {
         "contains": [
-          "ns = {\"__name__\": \"__main__\", \"__builtins__\": __builtins__}",
+          "ns = _make_session_namespace()",
           "resp = run_exec(rid, req.get(\"code\", \"\"), ns,",
           "ns[\"_\"] = val",
           "print(repr(val))"
         ],
         "occurrences": [
           {
-            "text": "ns = {\"__name__\": \"__main__\", \"__builtins__\": __builtins__}",
+            "text": "ns = _make_session_namespace()",
             "count": 1
           }
         ]
