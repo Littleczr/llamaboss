@@ -195,6 +195,14 @@ public:
                                    SkillScriptInfo& outScript,
                                    std::string& outError);
 
+    // Folder-qualified form: relPath is "<skill>\...\<script>.py" relative
+    // to the Skills root.  Matches the complete relative path first, then
+    // searches by name only inside that Skill's folder, so a same-named
+    // helper in another Skill can't make the reference ambiguous.
+    static bool ResolveQualifiedSkillScript(const std::string& relPath,
+                                            SkillScriptInfo& outScript,
+                                            std::string& outError);
+
     // ── Skill import ─────────────────────────────────────────────
     // Load an external Agent Skills folder (SKILL.md + optional
     // scripts/references/assets) into %USERPROFILE%\LlamaBoss\Skills.

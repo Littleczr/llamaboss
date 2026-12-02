@@ -267,6 +267,7 @@ inline std::string BuildMetricsMarkdown(const std::string& turnStatsTsv,
     bool anyCacheWrite = false, anyCost = false, anyFinish = false, anyShape = false,
          anyPrefix = false;
     long long sumCacheWrite = 0, cacheCtlOn = 0, cacheCtlLogged = 0;
+    long long costReqs = 0;   // requests with a provider-reported cost
     // Replies in turn_stats.tsv with no usage report (so no calibration row
     // and no request makeup), and how many of those LlamaBoss stopped.
     long long noUsageReplies = 0, repetitionStops = 0;
@@ -291,7 +292,7 @@ inline std::string BuildMetricsMarkdown(const std::string& turnStatsTsv,
         if (q.Bpt() > 0 && !q.model.empty()) bptByModel[q.model].push_back(q.Bpt());
         anyBreakdown |= q.HasBreakdown();
         if (q.cacheWrite >= 0) { anyCacheWrite = true; sumCacheWrite += q.cacheWrite; }
-        if (q.cost >= 0)       { anyCost = true; sumCost += q.cost; }
+        if (q.cost >= 0)       { anyCost = true; sumCost += q.cost; ++costReqs; }
         const std::string fin = q.FinishLabel();
         if (!fin.empty()) { anyFinish = true; ++finishCount[fin]; }
         if (q.StoppedForRepetition()) ++repetitionStops;
@@ -335,9 +336,15 @@ inline std::string BuildMetricsMarkdown(const std::string& turnStatsTsv,
     if (cacheCtlLogged > 0 && cacheCtlOn > 0)
         md += "| Anthropic cache_control | sent on " + Thousands(cacheCtlOn) + " of " +
               Thousands(cacheCtlLogged) + " requests |\n";
+    // Average over the requests that reported a cost: local replies and
+    // calibration-only rows have none and would dilute it.
     if (anyCost)
         md += "| Cost, provider-reported | $" + Fixed(sumCost, "%.4f") + " total, $" +
-              Fixed(sumCost / (double)reqs.size(), "%.4f") + " per request |\n";
+              Fixed(sumCost / (double)costReqs, "%.4f") + " per request" +
+              (costReqs != (long long)reqs.size()
+                   ? " (" + Thousands(costReqs) + " of " + Thousands((long long)reqs.size()) +
+                     " requests reported a cost)"
+                   : std::string()) + " |\n";
     if (anyPrefix) {
         for (const auto& [name, v] : prefixByModel) {
             md += "| Cacheable prefix (system + tools)";

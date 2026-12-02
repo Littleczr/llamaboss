@@ -1639,6 +1639,83 @@ bool ResolveWorkflowScriptInList(const std::vector<ProjectWorkflowScriptInfo>& s
     return false;
 }
 
+// Comparison key for a script path: backslash separators, no duplicate or
+// trailing separators, ASCII-lowercased (the same case rule the bare-name
+// resolver uses).
+std::string ScriptPathKey(std::string s)
+{
+    std::replace(s.begin(), s.end(), '/', '\\');
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+        if (c == '\\' && !out.empty() && out.back() == '\\') continue;
+        out.push_back(c);
+    }
+    while (!out.empty() && out.back() == '\\') out.pop_back();
+    return LbLowerAscii(out);
+}
+
+// Resolves a folder-qualified script reference ("<folder>\...\<script>.py",
+// relative to laneRoot) without consulting scripts in OTHER folders.
+//   1. The complete normalized path relative to laneRoot wins outright.
+//   2. Otherwise the usual name / stem / substring search runs, but only
+//      over scripts inside laneRoot\<folder>\ (so Skills\runPod\x.py still
+//      finds Skills\runPod\scripts\x.py).
+// A same-named script in another folder can no longer make a qualified
+// reference ambiguous; bare names keep their global search unchanged.
+bool ResolveQualifiedScriptInList(const std::vector<ProjectWorkflowScriptInfo>& scripts,
+                                  const std::string& laneRoot,
+                                  const std::string& relQuery,
+                                  const std::string& laneLabel,
+                                  const std::string& kindLabel,
+                                  ProjectWorkflowScriptInfo& outScript,
+                                  std::string& outError)
+{
+    outScript = ProjectWorkflowScriptInfo{};
+    outError.clear();
+
+    const std::string rootKey = ScriptPathKey(laneRoot);
+    const std::string relKey  = ScriptPathKey(relQuery);
+    const size_t firstSep = relKey.find('\\');
+    if (rootKey.empty() || relKey.empty() || firstSep == std::string::npos ||
+        firstSep == 0 || firstSep + 1 >= relKey.size()) {
+        outError = kindLabel + " path must look like " + laneLabel +
+                   "\\<folder>\\<script>.py.";
+        return false;
+    }
+
+    const std::string wanted = rootKey + "\\" + relKey;
+    for (const auto& script : scripts) {
+        if (ScriptPathKey(script.path) == wanted) {
+            outScript = script;
+            return true;
+        }
+    }
+
+    std::string relDisplay = relQuery;
+    std::replace(relDisplay.begin(), relDisplay.end(), '/', '\\');
+    const std::string folderDisplay = relDisplay.substr(0, relDisplay.find('\\'));
+    const std::string folderPrefix = rootKey + "\\" + relKey.substr(0, firstSep) + "\\";
+    std::vector<ProjectWorkflowScriptInfo> inFolder;
+    for (const auto& script : scripts) {
+        if (ScriptPathKey(script.path).rfind(folderPrefix, 0) == 0)
+            inFolder.push_back(script);
+    }
+    if (inFolder.empty()) {
+        outError = "No " + kindLabel + " found in " + laneLabel + "\\" +
+                   folderDisplay + "\\ (the folder is missing, has no "
+                   "instruction file, or holds no .py scripts).";
+        return false;
+    }
+
+    const std::string leaf = relDisplay.substr(relDisplay.find_last_of('\\') + 1);
+    if (!ResolveWorkflowScriptInList(inFolder, leaf, kindLabel, outScript, outError)) {
+        outError += " (searched only " + laneLabel + "\\" + folderDisplay + "\\)";
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 bool ProjectManager::CreateProjectWorkflow(const std::string& rootPath,
@@ -1727,23 +1804,25 @@ bool ProjectManager::ResolveProjectWorkflowScript(const std::string& rootPath,
 
     // Nested forms (Workflows\<folder>\<script>.py) are the layout the
     // flat-to-folder migration itself creates, so a model that /ls'es
-    // the Workflows folder will naturally emit them.  Mirror the
-    // Skills-lane rule: remember the FIRST component as the pinned
-    // folder, resolve the LAST component through the normal search,
-    // then verify the resolved script lives under the pinned folder.
-    std::string pinnedFolder;
+    // the Workflows folder will naturally emit them.  They resolve inside
+    // the named folder only (ResolveQualifiedScriptInList), so a helper
+    // with the same name in another workflow folder can't make the
+    // qualified form ambiguous.
+    std::string qualifiedRel;
     {
         const size_t firstSep = query.find_first_of("\\/");
         if (firstSep != std::string::npos) {
-            pinnedFolder = query.substr(0, firstSep);
+            const std::string pinnedFolder = query.substr(0, firstSep);
             const size_t lastSep = query.find_last_of("\\/");
-            query = query.substr(lastSep + 1);
-            if (pinnedFolder.empty() || query.empty()) {
+            const std::string leaf = query.substr(lastSep + 1);
+            if (pinnedFolder.empty() || leaf.empty()) {
                 outError = "Project workflow script path must end in a "
                            "script filename, e.g. "
                            "Workflows\\<folder>\\<script>.py.";
                 return false;
             }
+            qualifiedRel = query.substr(0, lastSep + 1);
+            query = leaf;
         }
     }
 
@@ -1762,26 +1841,15 @@ bool ProjectManager::ResolveProjectWorkflowScript(const std::string& rootPath,
         return false;
     }
 
-    if (!ResolveWorkflowScriptInList(scripts, query, "project workflow script",
-                                     outScript, outError)) {
-        return false;
+    if (!qualifiedRel.empty()) {
+        return ResolveQualifiedScriptInList(scripts, ProjectWorkflowsPath(rootPath),
+                                            qualifiedRel + query, "Workflows",
+                                            "project workflow script",
+                                            outScript, outError);
     }
 
-    if (!pinnedFolder.empty()) {
-        std::string resolvedLower = LbLowerAscii(outScript.path);
-        std::replace(resolvedLower.begin(), resolvedLower.end(), '/', '\\');
-        const std::string needle = "\\" + LbLowerAscii(pinnedFolder) + "\\";
-        if (resolvedLower.find(needle) == std::string::npos) {
-            outError = "Project workflow script " + query +
-                       " resolved outside the requested Workflows\\" +
-                       pinnedFolder + "\\ folder (found: " + outScript.path +
-                       "). Use the bare form " + query +
-                       " or the script's absolute path.";
-            outScript = ProjectWorkflowScriptInfo{};
-            return false;
-        }
-    }
-    return true;
+    return ResolveWorkflowScriptInList(scripts, query, "project workflow script",
+                                       outScript, outError);
 }
 
 // ── Skills public API ─────────────────────────────────────────────
@@ -1888,6 +1956,34 @@ bool ProjectManager::ResolveSkillScript(const std::string& requested,
     }
 
     return ResolveWorkflowScriptInList(scripts, query, "Skill script", outScript, outError);
+}
+
+bool ProjectManager::ResolveQualifiedSkillScript(const std::string& relPath,
+                                                 SkillScriptInfo& outScript,
+                                                 std::string& outError)
+{
+    outScript = SkillScriptInfo{};
+    outError.clear();
+
+    if (relPath.find(':') != std::string::npos ||
+        relPath.rfind("//", 0) == 0 || relPath.rfind("/", 0) == 0 ||
+        relPath.rfind("\\", 0) == 0) {
+        outError = "Not a Skill script reference.";
+        return false;
+    }
+    if (!HasLowerSuffix(relPath, ".py")) {
+        outError = "Skill scripts must be .py files.";
+        return false;
+    }
+
+    const auto scripts = ListSkillScripts(0);
+    if (scripts.empty()) {
+        outError = "There are no Python Skill scripts in LlamaBoss\\Skills.";
+        return false;
+    }
+    return ResolveQualifiedScriptInList(scripts, GetSkillsDir(), relPath,
+                                        "Skills", "Skill script",
+                                        outScript, outError);
 }
 
 // ── Skill import ──────────────────────────────────────────────────
@@ -2315,59 +2411,127 @@ bool ProjectManager::ExportSkillToZip(const std::string& skillContractPath,
     }
     const std::string stem = LeafFolderName(skillFolder);
 
-    wxFFileOutputStream fileOut(wxString::FromUTF8(zipPath));
-    if (!fileOut.IsOk()) {
-        outError = "Could not create the .zip file: " + zipPath;
+    // Build the archive in a unique temporary file next to the chosen
+    // destination (same volume, so the final step is a rename), and only
+    // replace the destination once the archive is complete and closed.
+    // Writing straight to zipPath would truncate an existing backup the
+    // user agreed to replace, and a failure (size cap, unreadable file,
+    // full disk) would then delete it with nothing to take its place.
+    const wxFileName destFn(wxString::FromUTF8(zipPath));
+    wxString tempWx;
+    {
+        wxLogNull quiet;
+        tempWx = wxFileName::CreateTempFileName(
+            destFn.GetPathWithSep() + "." + destFn.GetName() + ".export-");
+    }
+    if (tempWx.empty()) {
+        outError = "Could not create a temporary file next to: " + zipPath;
         return false;
     }
-    wxZipOutputStream zip(fileOut);
+    const std::string tempPath = std::string(tempWx.ToUTF8().data());
+    auto discardTemp = [&tempWx]() {
+        wxLogNull quiet;
+        ::wxRemoveFile(tempWx);
+    };
+    // The destination folder may be inside the Skill folder; never zip
+    // the archive being written (or the one being replaced) into itself.
+    const wxFileName tempFn(tempWx);
+    auto isOutputFile = [&tempFn, &destFn](const std::string& absFile) {
+        const wxFileName fn(wxString::FromUTF8(absFile));
+        return fn.SameAs(tempFn) || fn.SameAs(destFn);
+    };
 
-    // Reuse the bounded import walker: same junk-dir skips, reparse-point
-    // skips, and caps apply to exports.  Entries are rooted "<stem>/..."
-    // so the archive re-imports via the single-top-level-folder path.
-    std::size_t fileCount = 0;
-    unsigned long long totalBytes = 0;
-    const bool walked = WalkSkillImportTree(
-        skillFolder,
-        std::string(),
-        /*depth=*/1,
-        fileCount,
-        totalBytes,
-        /*onDir=*/nullptr,   // wxZipOutputStream creates parents implicitly
-        /*onFile=*/[&zip, &stem](const std::string& absFile,
-                                 const std::string& relFile) {
-            std::string rel = relFile;
-            std::replace(rel.begin(), rel.end(), '\\', '/');
-            if (!zip.PutNextEntry(
-                    wxString::FromUTF8(stem + "/" + rel))) {
-                return false;
-            }
-            std::ifstream in(std::filesystem::path(path_safety::Utf8ToWide(absFile)),
-                             std::ios::binary);
-            if (!in.is_open()) return false;
-            char buffer[64 * 1024];
-            while (in) {
-                in.read(buffer, sizeof(buffer));
-                const std::streamsize got = in.gcount();
-                if (got <= 0) break;
-                if (!zip.WriteAll(buffer, static_cast<size_t>(got)))
+    bool walked = false;
+    bool finalized = false;
+    {
+        wxFFileOutputStream fileOut(tempWx);
+        if (!fileOut.IsOk()) {
+            discardTemp();
+            outError = "Could not create the .zip file: " + zipPath;
+            return false;
+        }
+        wxZipOutputStream zip(fileOut);
+
+        // Reuse the bounded import walker: same junk-dir skips, reparse-point
+        // skips, and caps apply to exports.  Entries are rooted "<stem>/..."
+        // so the archive re-imports via the single-top-level-folder path.
+        std::size_t fileCount = 0;
+        unsigned long long totalBytes = 0;
+        walked = WalkSkillImportTree(
+            skillFolder,
+            std::string(),
+            /*depth=*/1,
+            fileCount,
+            totalBytes,
+            /*onDir=*/nullptr,   // wxZipOutputStream creates parents implicitly
+            /*onFile=*/[&zip, &stem, &isOutputFile](const std::string& absFile,
+                                                    const std::string& relFile) {
+                if (isOutputFile(absFile)) return true;   // skip, not a failure
+                std::string rel = relFile;
+                std::replace(rel.begin(), rel.end(), '\\', '/');
+                if (!zip.PutNextEntry(
+                        wxString::FromUTF8(stem + "/" + rel))) {
                     return false;
-            }
-            return !in.bad();
-        },
-        outError);
+                }
+                std::ifstream in(std::filesystem::path(path_safety::Utf8ToWide(absFile)),
+                                 std::ios::binary);
+                if (!in.is_open()) return false;
+                char buffer[64 * 1024];
+                while (in) {
+                    in.read(buffer, sizeof(buffer));
+                    const std::streamsize got = in.gcount();
+                    if (got <= 0) break;
+                    if (!zip.WriteAll(buffer, static_cast<size_t>(got)))
+                        return false;
+                }
+                return !in.bad();
+            },
+            outError);
+
+        if (walked) {
+            const bool zipClosed  = zip.Close();
+            const bool fileClosed = fileOut.Close();
+            finalized = zipClosed && fileClosed;
+        } else {
+            zip.Close();
+            fileOut.Close();
+        }
+    }   // streams destroyed: the temporary file is fully closed here
 
     if (!walked) {
-        zip.Close();
-        fileOut.Close();
-        ::wxRemoveFile(wxString::FromUTF8(zipPath));
+        discardTemp();
         if (outError.empty()) outError = "Zipping the Skill folder failed.";
+        outError += " Nothing was written; any existing file at the "
+                    "destination was left unchanged.";
+        return false;
+    }
+    if (!finalized) {
+        discardTemp();
+        outError = "Finalizing the .zip file failed. Any existing file at "
+                   "the destination was left unchanged.";
         return false;
     }
 
-    if (!zip.Close() || !fileOut.Close()) {
-        ::wxRemoveFile(wxString::FromUTF8(zipPath));
-        outError = "Finalizing the .zip file failed.";
+    // Swap the finished archive into place.  MoveFileExW with
+    // MOVEFILE_REPLACE_EXISTING keeps the old file if the replace fails
+    // (locked by another program, read-only, permissions).
+#ifdef __WXMSW__
+    const bool moved = ::MoveFileExW(
+        path_safety::Utf8ToWide(tempPath).c_str(),
+        path_safety::Utf8ToWide(zipPath).c_str(),
+        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+#else
+    bool moved = false;
+    {
+        wxLogNull quiet;
+        moved = wxRenameFile(tempWx, wxString::FromUTF8(zipPath), true);
+    }
+#endif
+    if (!moved) {
+        discardTemp();
+        outError = "Could not replace " + zipPath +
+                   " (is it open in another program?). The existing file "
+                   "was left unchanged.";
         return false;
     }
     return true;

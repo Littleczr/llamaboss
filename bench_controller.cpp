@@ -49,6 +49,8 @@ bool BenchController::Start(const Setup& setup, std::string& error)
     }
     if (safe.size() > 60) safe.resize(60);
     m_tsvPath.clear();
+    m_tsvRowsSaved = 0;
+    m_tsvError.clear();
     if (!m_setup.outDir.empty()) {
         wxFileName::Mkdir(wxString::FromUTF8(m_setup.outDir), wxS_DIR_DEFAULT, wxPATH_MKDIR_FULL);
         m_tsvPath = m_setup.outDir + std::string(1, static_cast<char>(wxFILE_SEP_PATH)) + m_startedAt + "_" + (safe.empty() ? "model" : safe) + ".tsv";
@@ -124,7 +126,7 @@ void BenchController::OnComplete(wxCommandEvent& e)
         run.stats = p->Stats();
     run.cache = bench::ClassifyCache(run.stats);
     m_runs.push_back(run);
-    AppendTsv(run);
+    if (AppendTsv(run)) ++m_tsvRowsSaved;
     if (m_cb.progress) m_cb.progress(bench::RunLine(run, m_setup.options.runs));
 
     if (static_cast<int>(m_runs.size()) >= m_setup.options.runs) {
@@ -157,29 +159,53 @@ void BenchController::Finish(const std::string& note)
 
     std::string text;
     if (!m_runs.empty()) {
-        std::string saved = m_tsvPath;
-        if (!saved.empty() && !wxFileExists(wxString::FromUTF8(saved))) saved.clear();
-        text = bench::Summary(m_runs, m_setup.label, !m_setup.target.managed, saved);
+        // "Saved:" only when every completed run is in the file.  The
+        // file merely existing is not proof: run 1 can be saved and a
+        // later append fail (disk full, file locked by Excel).
+        const int total = static_cast<int>(m_runs.size());
+        const bool allSaved = !m_tsvPath.empty() && m_tsvRowsSaved == total;
+        text = bench::Summary(m_runs, m_setup.label, !m_setup.target.managed,
+                              allSaved ? m_tsvPath : std::string());
+        if (!m_tsvPath.empty() && !allSaved) {
+            const std::string why = m_tsvError.empty() ? std::string("write failed") : m_tsvError;
+            if (m_tsvRowsSaved > 0) {
+                text += "Partly saved: " + m_tsvPath + " has " +
+                        std::to_string(m_tsvRowsSaved) + " of " + std::to_string(total) +
+                        " runs (" + why + "). The summary above covers all runs.";
+            } else {
+                text += "Results were not saved (" + why + "): " + m_tsvPath;
+            }
+        }
     }
     if (!note.empty()) text = text.empty() ? note : text + "\n" + note;
     if (text.empty()) text = "Benchmark finished with no completed runs.";
     if (m_cb.finished) m_cb.finished(text);
 }
 
-void BenchController::AppendTsv(const bench::Run& run)
+bool BenchController::AppendTsv(const bench::Run& run)
 {
-    if (m_tsvPath.empty()) return;
+    if (m_tsvPath.empty()) return false;
+    auto noteError = [this](const char* why) {
+        if (m_tsvError.empty()) m_tsvError = why;
+        return false;
+    };
     try {
         const std::filesystem::path p(path_safety::Utf8ToWide(m_tsvPath));
-        const bool fresh = !std::filesystem::exists(p);
+        std::error_code ec;
+        const bool fresh = !std::filesystem::exists(p, ec);
         std::ofstream f(p, std::ios::app);
-        if (!f) return;
+        if (!f) return noteError("could not open the file");
         if (fresh) f << bench::TsvHeader() << '\n';
         f << bench::TsvRow(run, m_setup.options.longPrompt,
                            wxDateTime::Now().FormatISOCombined(' ').ToStdString(),
                            m_setup.label)
           << '\n';
+        f.flush();
+        if (!f) return noteError("could not write to the file");
+        f.close();
+        if (f.fail()) return noteError("could not finish writing the file");
+        return true;
     } catch (...) {
-        // best-effort
+        return noteError("could not write to the file");
     }
 }

@@ -1,8 +1,41 @@
+# LlamaBoss 0.1.30 - Patch Notes
+
+## Highlights
+
+- **See what fills your context.** A new breakdown shows how the context window is being used, along with reply statistics.
+- **A model list that can update between releases.** Download Models gets its list from llamaboss.com, saves it locally, and falls back to the built-in list offline.
+
+## Models and downloads
+
+- The models documentation shows the website catalog and explains that it can change without an app update.
+- Downloads recognize an existing file of the same size. When a same-named file differs, you can keep both or replace it; a failed replacement keeps the old copy.
+- When you download a projector or draft model, LlamaBoss helps put it with the model that uses it.
+- Local-model tool support is checked more reliably; failed or timed-out checks are not saved as a verdict.
+
+## Agent and chat
+
+- Partial replies cut short by a provider remain visible, but their incomplete tool calls are not run. Reasoning-only agent replies get a retry.
+- Prompt-cache reuse is more reliable across turns, and tool-step messages specify which turn they belong to.
+- Context estimates and accounting for reasoning text are more accurate, including when a saved chat is reopened.
+
+## Documents, Skills and tools
+
+- Word text extraction handles content controls, nested tables and merged cells more consistently. ZIP extraction preserves empty folders.
+- Persistent Python handles more code that relies on the session being the main module.
+- Folder-qualified Skill and workflow scripts resolve within the named folder. Skill ZIP exports protect an existing destination if the export fails.
+- Web-page saves and Skill files work better with non-ASCII characters in Windows user names.
+
+## Reliability and diagnostics
+
+- Benchmark results report when not all runs could be saved.
+- Update checks compare pre-release versions more accurately.
+- Exported metrics calculate average cost using only requests that report a cost; token count rounding is also corrected.
+
 # LlamaBoss 0.1.29 - Patch Notes
 
 ## Safety
 
-- Tools can no longer read stored credentials. `git credential fill`, `gh auth token`, Windows Credential Manager, keyring, DPAPI, `.git-credentials`, gh `hosts.yml`, LlamaBoss `secrets.json` and browser password files are refused in PowerShell, Python and script-writing tools, even when tools are approved for the chat. On the Mac this also covers Keychain password reads.
+- Tools can no longer read stored credentials. `git credential fill`, `gh auth token`, Windows Credential Manager, keyring, DPAPI, `.git-credentials`, gh `hosts.yml`, LlamaBoss `secrets.json` and browser password files are refused in PowerShell, Python and script-writing tools, even when tools are approved for the chat. On the Mac, the shell tool also refuses Keychain password reads.
 - The [Open] button on file chips now respects the same blocked list as the `open` tool.
 - `.html` files opened by a model now open in your default browser instead of being read inline.
 
@@ -11,6 +44,7 @@
 - Add AI provider now lists models from a running llama-server (the list used to come up empty).
 - The local server scan checks ports 8080–8090 and labels what it finds "local server".
 - Provider window polish: clearer model counts, no stale unticked model rows, and Edit/Delete now work after you add service keys.
+- LlamaBoss warns before you rename or delete a key that a provider uses.
 - New Eject button in Manage Models (right-click the model pill) and an eject icon on the Project/Skills strip, to free VRAM when you need the GPU for something else. A model can't be ejected while it's working.
 
 ## Agent and tools
@@ -40,6 +74,7 @@
 
 - Saved provider settings and API keys are written safely: a failed save no longer leaves a half-written file.
 - A reminders file that can't be read no longer causes problems.
+- notes_append adds to a notes file instead of overwriting it.
 
 # LlamaBoss 0.1.27 - Patch Notes
 

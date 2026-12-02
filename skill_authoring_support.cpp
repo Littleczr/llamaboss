@@ -346,7 +346,9 @@ namespace {
 std::string LbReadFileHead(const std::string& path, size_t maxBytes)
 {
     if (path.empty()) return std::string();
-    std::ifstream f(path, std::ios::in | std::ios::binary);
+    // UTF-8 path (Skills live under %USERPROFILE%): u8path, not the narrow
+    // overload, or a non-ASCII user name reads every description as empty.
+    std::ifstream f(std::filesystem::u8path(path), std::ios::in | std::ios::binary);
     if (!f.is_open()) return std::string();
     std::string head(maxBytes, '\0');
     f.read(&head[0], static_cast<std::streamsize>(head.size()));
@@ -671,12 +673,13 @@ bool LbWriteUtf8TextFile(const std::string& path, const std::string& content)
     if (path.empty()) return false;
 
     // Create missing parent directories (the scripts subfolder on a
-    // first helper save).  Narrow-path std::filesystem matches the
-    // narrow-path std::ofstream below, so both agree on encoding.
+    // first helper save).  `path` is UTF-8: both the directory create and
+    // the std::ofstream below go through u8path so they agree on encoding
+    // (the narrow overloads would read it in the ANSI code page).
     {
         std::error_code ec;
         const std::filesystem::path parent =
-            std::filesystem::path(path).parent_path();
+            std::filesystem::u8path(path).parent_path();
         if (!parent.empty()) {
             std::filesystem::create_directories(parent, ec);
             // A failed create_directories on an already-existing dir is
@@ -684,7 +687,7 @@ bool LbWriteUtf8TextFile(const std::string& path, const std::string& content)
         }
     }
 
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    std::ofstream out(std::filesystem::u8path(path), std::ios::binary | std::ios::trunc);
     if (!out) return false;
     out.write(content.data(), static_cast<std::streamsize>(content.size()));
     return static_cast<bool>(out);

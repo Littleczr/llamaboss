@@ -182,6 +182,20 @@ int main()
         check(Has(pmd, "| Finish reasons | stop 1 |"), "no usage, not stopped: real finish kept");
     }
 
+    {
+        // Cost averages only over requests that reported one: a chat mixing
+        // an OpenRouter reply (cost) with local replies (none).
+        const std::string turns =
+            "time\tmodel\tprompt_tokens\tcost_usd\n"
+            "2026-11-12 10:00:00\tremote/a\t100\t0.01\n"
+            "2026-11-12 10:01:00\tlocal-b\t200\t\n"
+            "2026-11-12 10:02:00\tlocal-b\t300\t\n"
+            "2026-11-12 10:03:00\tlocal-b\t400\t\n";
+        const std::string md = BuildMetricsMarkdown(turns, "");
+        check(Has(md, "| Cost, provider-reported | $0.0100 total, $0.0100 per request "
+                      "(1 of 4 requests reported a cost) |"), "cost per request ignores uncosted rows");
+    }
+
     std::printf("\n%d/%d passed\n", passes, passes + fails);
     return fails ? 1 : 0;
 }

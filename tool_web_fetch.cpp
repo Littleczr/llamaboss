@@ -475,8 +475,11 @@ int CountLines(const std::string& text)
 bool WriteBinaryFile(const std::string& path, const std::string& data, std::string& err)
 {
     try {
-        std::filesystem::create_directories(std::filesystem::path(ParentDir(path)));
-        std::ofstream f(path, std::ios::binary);
+        // `path` is UTF-8 (built from the tool cwd).  u8path, not the
+        // narrow overloads: those read the bytes in the ANSI code page, so
+        // a non-ASCII Windows user name failed every web_fetch save.
+        std::filesystem::create_directories(std::filesystem::u8path(ParentDir(path)));
+        std::ofstream f(std::filesystem::u8path(path), std::ios::binary);
         if (!f) {
             err = "Could not open output file for writing: " + path;
             return false;

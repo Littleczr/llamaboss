@@ -23,6 +23,7 @@
 #include <Poco/JSON/Parser.h>
 #include <Poco/JSON/Stringifier.h>
 #include <Poco/URI.h>
+#include <cstdlib>
 #include <map>
 #include <set>
 #include <sstream>
@@ -277,6 +278,49 @@ inline void AppendAssistantToolTurn(Array::Ptr input,
     }
 }
 
+// ── Opt-in prompt-cache experiments ─────────────────────────────
+// The ChatGPT plan route caches erratically on some models (Sol, Astra,
+// Luna: identical prefixes seconds apart miss) while Terra caches well on
+// the same request bytes.  Two client-side levers are untested, so they
+// can be switched on for one session without a rebuild:
+//   set LLAMABOSS_RESPONSES_CACHE=nokey      omit prompt_cache_key
+//   set LLAMABOSS_RESPONSES_CACHE=implicit   send prompt_cache_options
+//                                            {"mode":"implicit"} (GPT-5.6+)
+//   set LLAMABOSS_RESPONSES_CACHE=nokey,implicit   both
+// Unset (the default) leaves every request exactly as before.  Applies to
+// every Responses endpoint, so compare one model on one route per run.
+struct CacheExperiment {
+    bool noKey = false;
+    bool implicitMode = false;
+};
+
+inline CacheExperiment ParseCacheExperiment(const char* raw)
+{
+    CacheExperiment e;
+    if (!raw) return e;
+    std::string v(raw);
+    for (char& c : v)
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+    std::size_t start = 0;
+    while (start <= v.size()) {
+        std::size_t end = v.find(',', start);
+        if (end == std::string::npos) end = v.size();
+        std::string tok = v.substr(start, end - start);
+        const auto b = tok.find_first_not_of(" \t");
+        const auto l = tok.find_last_not_of(" \t");
+        tok = (b == std::string::npos) ? std::string() : tok.substr(b, l - b + 1);
+        if (tok == "nokey") e.noKey = true;
+        else if (tok == "implicit") e.implicitMode = true;
+        start = end + 1;
+    }
+    return e;
+}
+
+inline CacheExperiment ReadCacheExperiment()
+{
+    return ParseCacheExperiment(std::getenv("LLAMABOSS_RESPONSES_CACHE"));
+}
+
 // chatgptPlan: the request rides a ChatGPT Plus/Pro plan through Sign in
 // with ChatGPT.  That route (siwc "Preview limitations") additionally:
 //   * rejects explicit system-role items -> the leading system prompt
@@ -307,8 +351,15 @@ inline std::string BuildChatRequest(const std::string& chatJson, bool chatgptPla
     request->set("store", false);
     // Per-conversation cache routing key from ChatHistory (see
     // BuildChatRequestJson).  Absent for callers that do not set it.
-    if (chat->has("prompt_cache_key") && chat->get("prompt_cache_key").isString())
+    const CacheExperiment cacheExperiment = ReadCacheExperiment();
+    if (!cacheExperiment.noKey &&
+        chat->has("prompt_cache_key") && chat->get("prompt_cache_key").isString())
         request->set("prompt_cache_key", chat->getValue<std::string>("prompt_cache_key"));
+    if (cacheExperiment.implicitMode) {
+        Object::Ptr cacheOptions = new Object;
+        cacheOptions->set("mode", std::string("implicit"));
+        request->set("prompt_cache_options", cacheOptions);
+    }
     if (chat->has("reasoning_effort") && !chat->isNull("reasoning_effort")) {
         Object::Ptr reasoning = new Object;
         reasoning->set("effort", lb_reasoning::OpenAIEffort(

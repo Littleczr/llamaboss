@@ -1,7 +1,8 @@
 #pragma once
 // model_downloader.h
 // Dialog for downloading curated GGUF models directly from HuggingFace.
-// All listed models are sourced from bartowski — no HF account required.
+// The list comes from llamaboss.com/catalog.json when reachable (cached),
+// else the built-in kModels; see model_catalog.h for the trust rules.
 
 #include <wx/wx.h>
 #include <wx/button.h>
@@ -17,35 +18,9 @@
 struct ThemeData;
 
 // ── Catalog entry ────────────────────────────────────────────────
-struct DownloadableModel
-{
-    std::string displayName;   // "Gemma 3 12B"
-    std::string tag;           // "Recommended" / "Fast" / etc.
-    std::string description;   // one-line blurb shown under the name
-    std::string author;        // HuggingFace author slug
-    std::string repo;          // HuggingFace repo slug
-    std::string filename;      // exact GGUF filename to download
-    std::string sizeDisplay;   // "7.8 GB" (shown in UI)
-    long long   sizeBytes;     // approximate, used for progress bar
-
-    // ── Optional vision projector (mmproj) ───────────────────────
-    // If the model is vision-capable, populate mmprojFilename with the
-    // projector's .gguf filename in the same HF repo. When non-empty
-    // and we're in casual mode, the downloader will pull the projector
-    // immediately after the main weights and save both in the bundle
-    // folder — so vision works out of the box with zero user knowledge
-    // of what an mmproj is. Leave empty for text-only models.
-    std::string mmprojFilename;
-    std::string mmprojSizeDisplay;  // "0.8 GB" — shown in status text
-    long long   mmprojSizeBytes = 0;
-
-    // ── First-run starter flag ───────────────────────────────────
-    // When true, this entry is the recommended starter model for
-    // brand-new users. In first-run mode the downloader reorders it
-    // to the top of the list and renders a "Start here" badge next
-    // to its name. Exactly one catalog entry should carry this flag.
-    bool firstRunStarter = false;
-};
+// DownloadableModel and the remote-catalog parser live in model_catalog.h
+// (portable, no wx) so the Mac build and the standalone test share them.
+#include "model_catalog.h"
 
 // ── Pasted-link pre-check (Manage Models) ────────────────────────
 // Blocking: call from a worker thread.  Fetches only the first 4 bytes
@@ -67,6 +42,19 @@ ModelUrlProbe ProbeModelUrl(const std::string& url);
 wxDECLARE_EVENT(wxEVT_DOWNLOAD_PROGRESS, wxCommandEvent);
 wxDECLARE_EVENT(wxEVT_DOWNLOAD_COMPLETE, wxCommandEvent);
 wxDECLARE_EVENT(wxEVT_DOWNLOAD_ERROR,    wxCommandEvent);
+// Posted by the catalog refresh worker after it saved a new, valid
+// catalog to the cache.  Carries no payload: the dialog re-reads the cache.
+wxDECLARE_EVENT(wxEVT_CATALOG_REFRESHED, wxCommandEvent);
+
+// ── Remote model catalog ─────────────────────────────────────────
+// Called once at startup with the running version, so catalog entries can
+// require a minimum app version.  (Thin wrapper over lb_model_catalog.)
+void SetModelCatalogAppVersion(const std::string& version);
+
+// The list the dialog should show right now: the cached remote catalog if
+// it is present and valid for this app version, else the built-in list.
+// Cheap (one small file read); UI thread.
+std::vector<DownloadableModel> LoadModelCatalog();
 
 // ── Background HTTPS download thread ────────────────────────────
 // Follows up to 8 redirects (HuggingFace CDN uses 1–2).
@@ -162,12 +150,17 @@ public:
     // First-run mode uses this to auto-load the model after close.
     std::string GetDownloadedModelPath() const { return m_downloadedPath; }
 
-    // The curated catalog — defined in model_downloader.cpp
+    // Built-in catalog — defined in model_downloader.cpp.  The fallback
+    // when llamaboss.com/catalog.json has never been fetched or is invalid.
+    // Keep it in step with the site's catalog.json at release time.
     static const std::vector<DownloadableModel> kModels;
 
 private:
     // UI construction
     void BuildUI();
+    // (Re)build the display order and the rows from m_models into m_scroll.
+    void PopulateList();
+    void BuildDisplayOrder();
     void BuildModelRow(wxSizer* listSizer, size_t idx,
                        const DownloadableModel& model);
 
@@ -190,6 +183,9 @@ private:
     void OnDownloadComplete(wxCommandEvent& ev);
     void OnDownloadError(wxCommandEvent&    ev);
     void OnClose(wxCloseEvent& ev);
+    // A newer catalog landed in the cache: swap the list in if no download
+    // is running (otherwise the next open picks it up).
+    void OnCatalogRefreshed(wxCommandEvent& ev);
 
     // Helpers
     // Complete = weights AND (for vision entries) the projector are on
@@ -204,6 +200,11 @@ private:
 
     const ThemeData*   m_theme;
     wxScrolledWindow*  m_scroll = nullptr;
+
+    // The list on screen: remote catalog (cached) or built-in.  m_rows,
+    // m_displayOrder and m_activeRow all index into this.  Only replaced
+    // while no download is active, so those indices never go stale.
+    std::vector<DownloadableModel>     m_models;
 
     std::vector<ModelRow>              m_rows;
     std::shared_ptr<std::atomic<bool>> m_cancelFlag;
@@ -245,7 +246,7 @@ private:
     std::string m_downloadedPath;     // Full GGUF path, set on terminal success
     wxTimer     m_autoCloseTimer;     // Fires once after terminal success
 
-    // Display order of catalog entries — indices into kModels. Built in
+    // Display order of catalog entries — indices into m_models. Built in
     // the constructor: in first-run mode the starter is moved to the
     // front; otherwise it matches the catalog order 1:1. m_rows stays
     // indexed by catalog position, so existing handlers are untouched.

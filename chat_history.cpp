@@ -10,6 +10,7 @@
 #include "var_store.h"           // elision spool: Vars\ lane + card sentinel
 #include "tool_call_elision.h"   // old tool-call argument elision
 #include "utf8_scrub.h"          // tool results -> valid UTF-8
+#include "think_blocks.h"        // StripThinkBlocks + its length-only twin (meter)
 
 // Poco headers for JSON
 #include <Poco/Timestamp.h>
@@ -526,67 +527,11 @@ static bool HasPersistedImageAttachment(const Poco::JSON::Object::Ptr& msg)
 
 // ─── Reasoning stripping ─────────────────────────────────────────
 //
-// Model thinking is display/storage-only: it renders once in the
-// collapsed block and persists in the conversation file, but it is
-// never resent on the wire.  Resending burns context (the meter
-// reclaims it automatically since counting happens on the stripped
-// wire copy) and deviates from what reasoning-model templates
-// expect — llama-server's own webui and the DeepSeek/OpenAI APIs
-// all drop prior-turn reasoning.
-//
-// Handles multiple blocks per message and an unterminated open tag
-// (a turn cancelled mid-thinking stores "<think>partial…" with no
-// close — dropped to end of content).  When anything was stripped,
-// leading whitespace left behind by the "</think>\n" separator is
-// trimmed so the wire content starts at the first visible byte.
-std::string StripThinkBlocks(const std::string& content)
-{
-    static const std::string kOpen  = "<think>";
-    static const std::string kClose = "</think>";
-
-    std::string out = content;
-    for (;;) {
-        const size_t open = out.find(kOpen);
-        if (open == std::string::npos) break;
-
-        const size_t close = out.find(kClose, open + kOpen.size());
-        if (close == std::string::npos) {
-            out.erase(open);          // unterminated — drop to end
-            break;
-        }
-        out.erase(open, close + kClose.size() - open);
-    }
-
-    // Orphan closer: reasoning that streamed as ordinary content (seen
-    // with Qwen3.8 when its thinking quoted a literal "<tool_call>" tag)
-    // arrives with no opening <think> but still ends in "</think>".  The
-    // pair loop above cannot see it, so the whole leaked block -- 10 KB
-    // in the observed case -- rode along on every later request.  Drop
-    // everything up to the last stray closer, unless that closer is
-    // quoted material: inside a ``` fence or wrapped in backticks/quotes
-    // (code or prose ABOUT think tags must survive).
-    {
-        const size_t stray = out.rfind(kClose);
-        if (stray != std::string::npos) {
-            size_t fences = 0;
-            for (size_t f = out.find("```"); f != std::string::npos && f < stray;
-                 f = out.find("```", f + 3))
-                ++fences;
-            const char before = stray > 0 ? out[stray - 1] : '\n';
-            const size_t afterPos = stray + kClose.size();
-            const char after = afterPos < out.size() ? out[afterPos] : '\n';
-            auto isQuote = [](char c) { return c == '`' || c == '"' || c == '\''; };
-            if (fences % 2 == 0 && !isQuote(before) && !isQuote(after))
-                out.erase(0, afterPos);
-        }
-    }
-
-    if (out.size() != content.size()) {
-        const size_t first = out.find_first_not_of(" \t\r\n");
-        out.erase(0, first == std::string::npos ? out.size() : first);
-    }
-    return out;
-}
+// Model thinking is display/storage-only and never goes back on the
+// wire.  The stripper lives in think_blocks.h next to ThinkStrippedSize,
+// the length-only twin the context meter counts with, so the two can
+// never disagree (context_stats_tests.cpp checks they don't).
+using lb_think::StripThinkBlocks;
 
 // ─── Tool-result compaction helpers ──────────────────────────────
 //
@@ -928,21 +873,6 @@ std::string ElideToolResultBody(const std::string& content,
     return out.str();
 }
 
-std::string StripAgentStepTrailer(const std::string& content)
-{
-    constexpr const char* kMarker = "\n\n[agent tool step ";
-    const size_t pos = content.rfind(kMarker);
-    if (pos == std::string::npos) return content;
-
-    const size_t close = content.find(']', pos + 2);
-    if (close == std::string::npos) return content;
-
-    // The trailer is always appended at the end of a formatted tool result.
-    // It may optionally be followed by the one-sentence budget warning; both
-    // are live-loop guidance and become misleading once older turns replay.
-    return content.substr(0, pos);
-}
-
 } // anonymous namespace
 
 ChatHistory::ChatHistory()
@@ -1224,37 +1154,103 @@ double ChatHistory::ElisionBudgetFraction()
 
 size_t ChatHistory::EstimateNextRequestTokens(const std::string& model,
                                               int contextTokens,
-                                              bool* wouldElide) const
+                                              bool* wouldElide,
+                                              const RequestBreakdown& last,
+                                              long long lastPromptTokens,
+                                              double textBytesPerToken) const
 {
-    size_t bytes = EstimateHistoryBytes();
-    bool capped = false;
-    if (contextTokens > 0) {
-        const size_t budget = (size_t)((double)contextTokens *
-                                       m_elisionBpt.Current(model) * kBudgetFraction);
-        if (bytes > budget) { bytes = budget; capped = true; }
-    }
-    if (wouldElide) *wouldElide = capped;
     const double measured = m_elisionBpt.MeasuredFor(model);
     const double bpt = measured > 0.0 ? measured : kBytesPerToken;
+    const size_t budget = contextTokens > 0
+        ? (size_t)((double)contextTokens * m_elisionBpt.Current(model) * kBudgetFraction)
+        : 0;
+
+    // Anchored: an earlier request of this chat for this model was
+    // counted exactly (reopened chat, or a same-model reload dropped the
+    // live anchor).  Its count plus the history added since, priced like
+    // that request's text.  Both history sizes come from the same
+    // measure, so what it gets wrong about the stored history (JSON
+    // escaping, trimmed tool results, placeholders) cancels out.
+    if (lastPromptTokens > 0 && last.historyBytes > 0 && !last.model.empty() &&
+        last.model == model) {
+        const context_stats::TextPricing price =
+            context_stats::PriceTextParts(last, lastPromptTokens, textBytesPerToken);
+        long long tokens = context_stats::AnchoredRequestTokens(
+            lastPromptTokens, price.tokensPerByte, last.historyBytes, EstimateHistoryBytes());
+        // The same cap as below, in tokens.  A request that was trimmed
+        // will be trimmed again (the sticky cut, or a fresh one after a
+        // reopen), so it keeps the "elided" tag below the cap too.
+        bool capped = false;
+        if (budget > 0) {
+            const long long capTokens = (long long)((double)budget / bpt);
+            if (tokens > capTokens) { tokens = capTokens; capped = true; }
+        }
+        if (wouldElide)
+            *wouldElide = capped || last.elidedCount > 0 || last.argsElidedCount > 0;
+        return (size_t)tokens;
+    }
+
+    // Unanchored: the stored history plus what the last known request
+    // added at build time (system prompt, tool catalog, reasoning
+    // replay), at the measured whole-body bytes/token.
+    size_t bytes = EstimateHistoryBytes() + last.FixedOverheadBytes();
+    bool capped = false;
+    if (budget > 0 && bytes > budget) { bytes = budget; capped = true; }
+    if (wouldElide) *wouldElide = capped;
     return (size_t)((double)bytes / bpt);
 }
 
-size_t ChatHistory::EstimateHistoryBytes() const
+namespace {
+// Zero-copy read of a string member (Object::get returns a Var by value,
+// which would copy every message body on every meter re-price).
+const std::string* FindStringMember(const Poco::JSON::Object& o, const char* key)
 {
+    for (auto it = o.begin(); it != o.end(); ++it) {
+        if (it->first != key) continue;
+        if (it->second.type() != typeid(std::string)) return nullptr;
+        try { return &it->second.extract<std::string>(); } catch (...) { return nullptr; }
+    }
+    return nullptr;
+}
+} // namespace
+
+size_t ChatHistory::EstimateHistoryBytes(size_t endIndex) const
+{
+    // Counts what BuildChatRequestJson will send for each stored message,
+    // as far as a cheap walk can tell: reasoning is stripped (lengths
+    // only, think_blocks.h), retired Goal messages and empty placeholders
+    // are skipped, and a reply still streaming is read from the stream
+    // buffer, which holds ALL of it (the JSON object lags by up to 4 KiB;
+    // adding both used to count the reply twice while it streamed).
+    // Not modelled: JSON escaping, the elision pass, the sanitizer.  The
+    // anchored meter estimate takes differences of this measure, so those
+    // cancel there.
+    const size_t n = std::min(endIndex, m_messages.size());
     size_t bytes = 0;
-    for (const auto& msg : m_messages) {
+    for (size_t i = 0; i < n; ++i) {
+        const auto& msg = m_messages[i];
         if (!msg) continue;
-        try {
-            if (msg->has("content") && !msg->isNull("content"))
-                bytes += msg->getValue<std::string>("content").size();
-        } catch (...) { /* non-string content — skip */ }
+        static const std::string kNoRole;
+        const std::string* rolePtr = FindStringMember(*msg, "role");
+        const std::string& role = rolePtr ? *rolePtr : kNoRole;
+        const bool assistant = role == "assistant";
+
+        const std::string* content = nullptr;
+        if (assistant && i + 1 == m_messages.size() && m_streamBufferDirty > 0)
+            content = &m_streamBuffer;
+        else
+            content = FindStringMember(*msg, "content");
+        if (content && IsRetiredGoalContinuationMessage(role, *content)) continue;
+        const size_t contentBytes = !content ? 0
+            : assistant ? lb_think::ThinkStrippedSize(*content) : content->size();
+
         // tool_calls sidecar: name + arguments lengths plus a fixed
         // per-call overhead.  The old flat 200 bytes hid what dominates
         // long agent chats (multi-KB script arguments).  Walked, not
         // stringified: this runs on every revision change while the
         // meter has no exact anchor, including during streaming.
+        size_t callBytes = 0;
         if (msg->has("tool_calls")) {
-            size_t callBytes = 0;
             try {
                 const auto calls = msg->getArray("tool_calls");
                 for (size_t k = 0; calls && k < calls->size(); ++k) {
@@ -1262,20 +1258,29 @@ size_t ChatHistory::EstimateHistoryBytes() const
                     const auto call = calls->getObject((unsigned)k);
                     const auto fn = call ? call->getObject("function") : nullptr;
                     if (!fn) continue;
-                    if (fn->has("name") && fn->get("name").isString())
-                        callBytes += fn->getValue<std::string>("name").size();
-                    if (fn->has("arguments") && fn->get("arguments").isString())
-                        callBytes += fn->getValue<std::string>("arguments").size();
+                    if (const std::string* nm = FindStringMember(*fn, "name"))
+                        callBytes += nm->size();
+                    if (const std::string* args = FindStringMember(*fn, "arguments"))
+                        callBytes += args->size();
                 }
             } catch (...) { callBytes = 0; }
-            bytes += callBytes ? callBytes : 200;
+            if (!callBytes) callBytes = 200;
         }
-        bytes += 40;                               // per-message JSON + role
+        // The build drops an assistant turn with nothing visible and no
+        // calls (a thinking-only reply, a placeholder).
+        if (assistant && contentBytes == 0 && callBytes == 0) continue;
+        bytes += contentBytes + callBytes + 40;    // + per-message JSON + role
     }
-    // Include content still sitting in the streaming buffer that hasn't
-    // been synced to the JSON object yet (sub-4KiB partial replies).
-    bytes += m_streamBuffer.size();
     return bytes;
+}
+
+size_t ChatHistory::EstimateHistoryBytesBeforeLastReply() const
+{
+    for (size_t i = m_messages.size(); i-- > 0;) {
+        const std::string* role = m_messages[i] ? FindStringMember(*m_messages[i], "role") : nullptr;
+        if (role && *role == "assistant") return EstimateHistoryBytes(i);
+    }
+    return EstimateHistoryBytes();
 }
 
 std::string ChatHistory::BuildChatRequestJson(const std::string& model, bool stream,
@@ -1442,38 +1447,18 @@ std::string ChatHistory::BuildChatRequestJson(const std::string& model, bool str
         wire.push_back(std::move(w));
     }
 
-    // ── Step 1b: strip stale live-loop budget trailers ──────────
-    // AgentController appends a model-facing "[agent tool step N of 12]"
-    // trailer to each counted tool result while a loop is iterating.
-    // Trailers from EARLIER user turns are stale (a previous turn's "budget
-    // nearly exhausted" must not steer this one), so they are stripped.
-    //
-    // Trailers from the CURRENT turn -- every tool result after the newest
-    // real user message -- are kept, even the older ones.  Stripping the
-    // previous step's trailer on each new request (the old rule: keep only
-    // the newest) rewrote a message in the middle of the prompt on every
-    // agent step, so no prompt cache could ever extend past it: llama-server
-    // re-processed the tail each step, and Anthropic's rolling breakpoint
-    // never hit, re-writing the whole conversation at 1.25x input price
-    // every step.  Within a turn the trailers are a monotonic history
-    // ("step 3 of 12", "step 4 of 12", ...), so keeping them misleads
-    // nothing; the bytes now change only once, when the next user turn
-    // starts.
-    size_t newestRealUserForTrailers = wire.size();
-    for (size_t i = wire.size(); i-- > 0;) {
-        const WireMsg& w = wire[i];
-        if (w.role == "user" && !w.isToolResult && w.toolCallId.empty()) {
-            newestRealUserForTrailers = i;
-            break;
-        }
-    }
-
-    for (size_t i = 0; i < wire.size(); ++i) {
-        if (!wire[i].isToolResult && wire[i].toolCallId.empty()) continue;
-        if (newestRealUserForTrailers == wire.size() ||   // no user turn found
-            i > newestRealUserForTrailers) continue;     // current turn: keep
-        wire[i].content = StripAgentStepTrailer(wire[i].content);
-    }
+    // ── Step 1b: agent step trailers stay as stored ─────────────
+    // AgentController appends "[agent tool step N of M this turn]" to each
+    // counted tool result.  They are NOT stripped here, from any turn.
+    // The old rule stripped every trailer at or before the newest real
+    // user message, so the moment the user sent a new message every tool
+    // result of the previous turn changed bytes.  Every provider cache
+    // keys on an exact prefix, so the cache fell back to the first tool
+    // result of that turn (often just system + tools) on every new user
+    // message -- measured Nov 2026: Terra 16,000 cached of 100K+, Gemini
+    // 18,270 every turn.  History is now append-only; the trailer wording
+    // itself says the count is per turn, so old "nearly used up" notes
+    // cannot be mistaken for the current turn's budget.
 
     // ── Step 1c: image carrier selection ─────────────────────────
     // User-attached images are persisted to the conversation's
@@ -2330,7 +2315,13 @@ std::string ChatHistory::BuildChatRequestJson(const std::string& model, bool str
         RequestBreakdown b;
         b.totalBytes   = body.size();
         b.elidedCount  = m_lastBuildElidedCount;
+        b.argsElidedCount = m_lastBuildArgsElidedCount;
         b.messageCount = static_cast<int>(wire.size());
+        b.model        = model;
+        // The meter's measure of the history this request came from; a
+        // later estimate adds only what changed since (see
+        // EstimateNextRequestTokens).  One cheap walk per build.
+        b.historyBytes = EstimateHistoryBytes();
         if (toolsArr) b.toolsBytes = toolsArrayJson.size();
         for (const WireMsg& w : wire) {
             const size_t c = w.content.size();

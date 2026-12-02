@@ -9,6 +9,10 @@ int fails=0;
 #define T(x) do{if(!(x)){printf("FAIL line %d: %s\n",__LINE__,#x);fails++;}}while(0)
 static bool Near(double a,double b){return std::fabs(a-b)<0.01;}
 int main(){
+ // FormatCount never shows "1000.0k"
+ EQ(TurnStats::FormatCount(999949),"999.9k"); EQ(TurnStats::FormatCount(999950),"1.00M");
+ EQ(TurnStats::FormatCount(999999),"1.00M"); EQ(TurnStats::FormatCount(1350000),"1.35M");
+ EQ(TurnStats::FormatCount(612),"612"); EQ(TurnStats::FormatCount(17214),"17.2k");
  // llama-server reply
  TurnStats a; a.firstByteMs=120; a.firstTokenMs=480; a.firstContentMs=900; a.lastTokenMs=8000; a.totalMs=8100;
  a.promptTokens=13200; a.completionTokens=512; a.hasServerTimings=true; a.serverPromptN=77; a.serverCacheN=13123;

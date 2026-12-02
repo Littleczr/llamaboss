@@ -141,7 +141,7 @@ void AppendFileTools(std::ostringstream& p, bool xml)
       << "  edit: OLD must appear EXACTLY ONCE. On 'ambiguous', enlarge OLD with surrounding context; on 'not found', read the file and copy the exact text (indentation and trailing spaces matter). Line endings are normalized for matching and preserved. Empty NEW deletes OLD; empty OLD is rejected. Do not use edit to rewrite a whole script or large file.\n"
       << "  delete removes one file or one EMPTY folder per call (non-recursive; a missing path returns 'not found'; never the working directory itself). To clean up a tree, ls it and delete the entries first.\n";
     if (xml) {
-        p << "  copy duplicates a file byte-for-byte with SHA-256 verification -- use it whenever a file must be copied or made byte-identical; never read a file and re-write its contents to copy it. hash returns SHA-256 and size, and with an expected digest or second file path a Match: True/False line -- use it for every digest check instead of writing a script (web_fetch_url results already state byte size and SHA-256).\n";
+        p << "  copy duplicates a file byte-for-byte with SHA-256 verification -- use it whenever a file must be copied or made byte-identical; never read a file and re-write its contents to copy it. hash returns SHA-256 and size, and with an expected digest or second file path a Match: True/False line -- use it for single-file digest checks instead of writing a script (web_fetch_url results already state byte size and SHA-256). To verify a whole folder or many files, use one PowerShell Get-FileHash command (for example a Compare-Object of relative path + hash for both trees) and report its summary line.\n";
     }
     p << "  When you report a hash, commit id, or other long hex value, copy it exactly from a tool result or the user's message -- never retype or reconstruct it. Prefer quoting the hash tool's Match: True/False line.\n"
 #ifdef _WIN32
@@ -237,6 +237,8 @@ void AppendPowerShell(std::ostringstream& p, bool xml)
 void AppendWorkflowRules(std::ostringstream& p)
 {
     p << "Continuation rule: when the user asked for a finished result and a tool step only prepares it (installing a missing package, creating or repairing a helper script, fixing code after a failed run), continue with the next tool call instead of stopping with a progress update. After repairing a helper that failed, timed out, or produced an incomplete result, run it again with the same relevant inputs. Stop only when blocked, user input is truly missing, approval is pending, or the requested result has been produced.\n"
+      << "Tool step count: each counted tool result ends with [agent tool step N of M this turn]. The count restarts with every new user message, so a \"nearly used up\" note from an earlier turn does not limit the current one.\n"
+      << "User-named tools: the tool preferences in these instructions are defaults. When the user explicitly asks for a specific tool, command, or method (for example PowerShell Get-FileHash instead of the hash tool), use what they asked for; approval and safety rules still apply.\n"
       << "\n"
       << NotesAgentPromptGuidance()
       << "\n"

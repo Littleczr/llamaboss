@@ -3748,7 +3748,7 @@ std::vector<ToolSpec> BuildBuiltinSpecs()
             "Read-only SHA-256 of one file, streamed. Absolute local paths outside the cwd may be inspected when readable.");
         hashSafety.dispatchOnWorker = true;
         addBatchSafe(tool_names::kHash,
-            "Compute a file's SHA-256 and byte size. Give expected (a 64-hex digest or a second file path) to get a literal Match: True/False line. Use this for every hash check or comparison instead of writing a script, and quote its output rather than retyping digests.",
+            "Compute one file's SHA-256 and byte size. Give expected (a 64-hex digest or a second file path) to get a literal Match: True/False line. Use this for single-file hash checks instead of writing a script, and quote its output rather than retyping digests. To verify a whole folder or many files, or when the user asks for PowerShell Get-FileHash, use one PowerShell Get-FileHash command instead.",
             kSchemaHash,
             std::move(hashSafety),
             ValHash, DoHash);

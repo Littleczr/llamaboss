@@ -226,6 +226,25 @@ def _install_helpers(ns):
     ns["peek"] = peek
 
 
+def _make_session_namespace():
+    # The session's code runs as __main__, so classes and functions it
+    # defines get __module__ == "__main__".  pickle, copy, typing's
+    # forward-reference lookup and dataclasses all resolve that name
+    # through sys.modules["__main__"].  This script is itself __main__,
+    # so register a real module for the session and use ITS dict for
+    # every cell; otherwise those lookups land on the kernel and fail.
+    # The kernel module stays reachable as sys.modules["lb_kernel"]
+    # (its functions keep their own globals either way).
+    import types
+    kernel_mod = sys.modules.get("__main__")
+    if kernel_mod is not None:
+        sys.modules["lb_kernel"] = kernel_mod
+    session = types.ModuleType("__main__")
+    session.__dict__["__builtins__"] = __builtins__
+    sys.modules["__main__"] = session
+    return session.__dict__
+
+
 def main():
     if len(sys.argv) < 2:
         os._exit(2)
@@ -271,7 +290,7 @@ def main():
         _fatal(crash_out, "init failed: %r" % (e,))
         return
 
-    ns = {"__name__": "__main__", "__builtins__": __builtins__}
+    ns = _make_session_namespace()
     _install_helpers(ns)
 
     while True:

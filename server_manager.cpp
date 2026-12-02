@@ -3009,6 +3009,7 @@ bool ServerManager::StartServer(const std::string& ggufPath, const ServerConfig&
     m_loadedMmproj        = launchMmproj;
     m_currentMtpEnabled   = launchMtpEnabled;
     m_currentJinjaEnabled = launchJinjaEnabled;
+    m_currentServerBinary = serverBin;
 
     if (m_logger)
         m_logger->information("llama-server started, PID=" +
@@ -3114,6 +3115,7 @@ void ServerManager::StopServerInternal(bool invalidateGeneration)
     m_loadedMmproj.clear();
     m_currentMtpEnabled = false;
     m_currentJinjaEnabled = false;
+    m_currentServerBinary.clear();
     m_slotOwner.clear();
     m_slotDirty = false;
     // (AbandonSlotQueue above already superseded any prewarm.)
