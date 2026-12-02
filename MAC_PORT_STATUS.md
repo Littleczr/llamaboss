@@ -978,14 +978,14 @@ checkout of 8814026; the 9e8b3d3 packages are refused there. Those are kept in
 
 ## Next task
 
-0. **Windows 0.1.29 on the site**: when the PC publishes it, start from LATEST (site 0.2.14).
 1. **Needs the user:** fresh-account test with `/Users/Shared/LlamaBoss-FreshTest` (checklist
    inside): create a standard user account and log in to it.
 2. **Needs the user:** rotate the Cloudflare Pages API token (it was printed into a session
    transcript on 2026-10-13; not sent anywhere else) and update the credentials file on the share.
-3. Site deploys from either side start from `Websites/LATEST.json`. As of 2026-11-12 it names
-   `LlamaBoss_Website_v0_2_14_mac_v0_1_29_20261112_054534.zip` (site 0.2.14, Windows 0.1.27,
-   Mac 0.1.29; live checked identical).
+3. Site deploys from either side start from `Websites/LATEST.json`. As of 2026-12-02 it names
+   `LlamaBoss_Website_v0_2_17_mac_v0_1_30_20261202_104725.zip` (site 0.2.17, Windows + Mac 0.1.30).
+   The site now has a build: source in `~/Desktop/LlamaBoss_Website_work/v0_2_17/public`, run
+   `python3 -I scripts/build.py`, deploy and package `dist/` (the /docs/models table comes from catalog.json).
 4. PC findings for 0.1.26: `## Known issues` in the share's `NEXT_RELEASE.md`.
 5. File-tool boundary cases on the Mac (symlinks, case-sensitive volume), milestone 7.
 6. The `Tests/` suite now also runs on the Mac (`macos/run_native_tests.zsh`); see the
