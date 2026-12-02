@@ -928,6 +928,40 @@ checkout of 8814026; the 9e8b3d3 packages are refused there. Those are kept in
   `Websites/LlamaBoss_Website_v0_2_14_mac_v0_1_29_20261112_054534.zip`, LATEST.json updated.
   Unpublished 0.2.13 rewrite must carry these changes over (noted in its HANDOFF.md).
 
+## Merge of `main` 842a52c (Windows 0.1.30) and Mac 0.1.30 release — 2026-12-02
+
+- **Merge** `1490f4d`. main brought the context-window breakdown, completion_fixes,
+  toolprotocol/protocolfix, nov22_fixes, cachefix and the remote model catalog
+  (`model_catalog.h`, `model_downloader.cpp/.h`, `SetModelCatalogAppVersion` in MyFrame's
+  constructor; the Mac starts through the same constructor, so it runs before first-run
+  onboarding or any Download Models opener). Conflicts: `model_downloader.cpp` (Mac
+  `LbMacWording` now applied to the loaded catalog's descriptions, `m_models`; its generic
+  "Needs N+ GB VRAM" rule covers new remote text), `project_manager.cpp` (main's temp-file Skill
+  export; the `std::filesystem::path` wrap stays for libc++), `update_checker.cpp` (main's
+  pre-release helpers before the `_WIN32` HttpsGet). Windows view of the three files: the same
+  long-standing helper differences (LbUiPt, filesystem::path wraps, one blank line), nothing new.
+- **Native tests**: unchanged baseline (command_policy PowerShell 13 N/A; Tests/ 104/112 =
+  7 `Vars\` separator cases + stale R0_S3); new `model_catalog_tests` 74 passed, 0 failed
+  (also built standalone with the requested clang++ line), `completion_outcome_tests` 28/28,
+  `context_stats_tests` all passed.
+- **Catalog verified in the app**: Download Models logged `Model catalog: saved new list
+  (9 models)`; `model_catalog.json` in the data folder is byte-identical to the site file. Poco +
+  OpenSSL on the Mac completes llamaboss.com's TLS chain (no certificate error). Offline (app run
+  under `sandbox-exec` denying outbound 80/443): with the cache, `Model catalog: fetch failed:
+  I/O error: 1: [2606:4700:3035::ac43:90a0]:443` and the saved list shows; with the cache moved
+  aside, the built-in list shows. Cache restored afterwards.
+- **Also verified**: local chat (Qwen3.5-4B-MTP, agent mode) answers; prewarm reused (233 new
+  tokens); context breakdown panel opens from the ctx meter with Filled by + Last reply.
+- **llama.cpp**: Windows bundles b12627; the Mac still bundles b11429 (not changed in this release).
+- **DMG**: built and signed (`dist/LlamaBoss-0.1.30-macOS.dmg`, 55,171,556 bytes, unnotarized),
+  but **notarization was refused**: `HTTP status code: 403. A required agreement is missing or has
+  expired.` The user has to accept the updated agreement at developer.apple.com (Account). Then
+  rerun `macos/package.sh --notarize LlamaBoss-notary`. Not uploaded; site not changed.
+- **Site 0.2.17 prepared** in `~/Desktop/LlamaBoss_Website_work/v0_2_17` (public/ = the PC's live
+  0.2.16 package rebuilt by build.py, byte-identical) + `edit_0217_docs.py <public> <dmg sha>`:
+  New in 0.1.30 (incl. Windows llama.cpp b12627), Applies lines, models page "0.1.21 for Windows"
+  fixed + Mac models folder, privacy row for catalog.json, Mac 0.1.30 links and `mac_*`.
+
 ## Next task
 
 0. **Windows 0.1.29 on the site**: when the PC publishes it, start from LATEST (site 0.2.14).
