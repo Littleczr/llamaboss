@@ -189,7 +189,7 @@ When the login keychain has an "Apple Development" (or, failing that, a self-sig
 | 5 | Remote endpoint streams; stop works | **Verified** streaming with OpenRouter GPT 6 Luna (2026-10-11 onward). Stop during a remote stream verified (2026-10-13) |
 | 6 | Shell and Python tools | **Done**: zsh shell tool (2026-10-11), Python helpers and scripts (2026-10-11), `py` session (2026-10-12), web fetch (2026-10-12), bundled Python runtime (2026-10-13) |
 | 7 | File-tool boundaries, protected credentials, packaged app | Credentials in the Keychain **verified**; packaged, notarized app **done** (2026-10-12). File-tool boundary cases (symlinks, case-sensitive volumes) implemented, not systematically tested |
-| 8 | Public Mac release | **Done 2026-10-12**: Beta 0.1.23 on R2 and llamaboss.com. 0.1.24 with the bundled Python notarized and published 2026-10-13 (R2 + site 0.2.9). 0.1.25 notarized and published 2026-10-15 (R2 + site 0.2.11). 0.1.29 notarized and published 2026-11-12 (R2 + site 0.2.14, Mac-only; Windows still 0.1.27) |
+| 8 | Public Mac release | **Done 2026-10-12**: 0.1.30 notarized and published 2026-12-02 (R2 + site 0.2.17). Beta 0.1.23 on R2 and llamaboss.com. 0.1.24 with the bundled Python notarized and published 2026-10-13 (R2 + site 0.2.9). 0.1.25 notarized and published 2026-10-15 (R2 + site 0.2.11). 0.1.29 notarized and published 2026-11-12 (R2 + site 0.2.14, Mac-only; Windows still 0.1.27) |
 
 ## Implemented for macOS (compiles; runtime verification pending unless noted)
 
@@ -953,14 +953,28 @@ checkout of 8814026; the 9e8b3d3 packages are refused there. Those are kept in
 - **Also verified**: local chat (Qwen3.5-4B-MTP, agent mode) answers; prewarm reused (233 new
   tokens); context breakdown panel opens from the ctx meter with Filled by + Last reply.
 - **llama.cpp**: Windows bundles b12627; the Mac still bundles b11429 (not changed in this release).
-- **DMG**: built and signed (`dist/LlamaBoss-0.1.30-macOS.dmg`, 55,171,556 bytes, unnotarized),
-  but **notarization was refused**: `HTTP status code: 403. A required agreement is missing or has
-  expired.` The user has to accept the updated agreement at developer.apple.com (Account). Then
-  rerun `macos/package.sh --notarize LlamaBoss-notary`. Not uploaded; site not changed.
-- **Site 0.2.17 prepared** in `~/Desktop/LlamaBoss_Website_work/v0_2_17` (public/ = the PC's live
-  0.2.16 package rebuilt by build.py, byte-identical) + `edit_0217_docs.py <public> <dmg sha>`:
-  New in 0.1.30 (incl. Windows llama.cpp b12627), Applies lines, models page "0.1.21 for Windows"
-  fixed + Mac models folder, privacy row for catalog.json, Mac 0.1.30 links and `mac_*`.
+- **llama.cpp b11429 checked against catalog.json** (user asked before keeping it; no weights
+  downloaded): GGUF headers read via HTTP range requests, then the b11429 source. Architectures
+  gemma3, llama, gemma4 (MoE experts in `src/models/gemma4.cpp` cover 26B A4B), gpt-oss
+  (`openai-moe.cpp`, MXFP4 Metal kernels), qwen35 (Qwen 3.8 27B) are in `src/llama-arch.cpp`;
+  projectors gemma4v/gemma4a, gemma4uv/gemma4ua (Gemma 4 12B, own graph files
+  `tools/mtmd/models/gemma4uv.cpp`/`gemma4ua.cpp`) and qwen3vl_merger are in `clip-impl.h`. All
+  supported, so the Mac stays on b11429 (`llama-server --version`: build 11429, d81235049).
+- **DMG**: first notarization refused (HTTP 403, Apple agreement); after the user accepted it,
+  the 403 cleared about 3 minutes later. `dist/LlamaBoss-0.1.30-macOS.dmg`, 55,173,532 bytes,
+  SHA-256 `4f6a1a83ff81cbd712cb9316919390f5f40d4d2d25bd3482642637d807c52311`, notarized
+  (Accepted, id 75c88824-c728-465c-8d05-48e21ed2b67d), stapled, Gatekeeper "Notarized Developer
+  ID". R2 `LlamaBoss_Beta_v0.1.30_macOS.dmg`, public URL re-downloaded and hash-matched. Copied
+  to the share `Releases/Mac/` (+ _SHA256.txt). Log: `dist/package-0.1.30.log`. Mac notes
+  `Releases/notes/0.1.30-mac.md`.
+- **Site 0.2.17** live 2026-12-02: built from LATEST (the PC's
+  `LlamaBoss_Website_v0_2_16_win_v0_1_30_20261202_100850.zip`, live checked identical; public/
+  rebuilt by build.py byte-identical) + `edit_0217_docs.py`: New in 0.1.30 (incl. Windows llama.cpp
+  b12627), Start here/FAQ/models "Applies to LlamaBoss 0.1.30 for Windows and Mac", models page lead
+  + Mac models folder, privacy row for catalog.json, Mac 0.1.30 links and `mac_*` (Windows fields
+  unchanged). Preview `mac-0-1-30.llamaboss.pages.dev`, then production; live re-checked identical;
+  catalog.json still SHA-256 7CEA378C…. Package
+  `Websites/LlamaBoss_Website_v0_2_17_mac_v0_1_30_20261202_104725.zip`, LATEST.json updated.
 
 ## Next task
 
