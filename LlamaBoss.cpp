@@ -95,7 +95,15 @@
 #include "chat_folders.h"
 
 // ─── Application version ─────────────────────────────────────
+#ifdef __APPLE__
+// Mac release number.  main's "LlamaBoss 0.1.31" commit (be1af9d) set the
+// shared line below to 0.1.35 while version.json and the published Windows
+// installer are 0.1.31; a Mac app reporting 0.1.35 would never be offered
+// 0.1.32-0.1.35 by the update check.  CMake reads the first match (this one).
+static const char* LLAMABOSS_VERSION = "0.1.31";
+#else
 static const char* LLAMABOSS_VERSION = "0.1.35";
+#endif
 
 // Native menu command ids. Keep above wxID_HIGHEST to avoid collisions
 // with stock wxWidgets commands.
