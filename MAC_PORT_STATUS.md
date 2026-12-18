@@ -153,9 +153,9 @@ Intended divergences from Windows. Features that are simply not ported yet are l
 ```sh
 # one-time: unpack a llama.cpp macOS release (git-ignored)
 mkdir -p third_party/llama.cpp
-curl -L -o third_party/llama-b11429-bin-macos-arm64.tar.gz \
-  https://github.com/ggml-org/llama.cpp/releases/download/b11429/llama-b11429-bin-macos-arm64.tar.gz
-tar -xzf third_party/llama-b11429-bin-macos-arm64.tar.gz -C third_party/llama.cpp
+curl -L -o third_party/llama-b12974-bin-macos-arm64.tar.gz \
+  https://github.com/ggml-org/llama.cpp/releases/download/b12974/llama-b12974-bin-macos-arm64.tar.gz
+tar -xzf third_party/llama-b12974-bin-macos-arm64.tar.gz -C third_party/llama.cpp
 
 cmake -S . -B build_macos -G Ninja
 cmake --build build_macos
@@ -189,7 +189,7 @@ When the login keychain has an "Apple Development" (or, failing that, a self-sig
 | 5 | Remote endpoint streams; stop works | **Verified** streaming with OpenRouter GPT 6 Luna (2026-10-11 onward). Stop during a remote stream verified (2026-10-13) |
 | 6 | Shell and Python tools | **Done**: zsh shell tool (2026-10-11), Python helpers and scripts (2026-10-11), `py` session (2026-10-12), web fetch (2026-10-12), bundled Python runtime (2026-10-13) |
 | 7 | File-tool boundaries, protected credentials, packaged app | Credentials in the Keychain **verified**; packaged, notarized app **done** (2026-10-12). File-tool boundary cases (symlinks, case-sensitive volumes) implemented, not systematically tested |
-| 8 | Public Mac release | **Done 2026-10-12**: 0.1.30 notarized and published 2026-12-02 (R2 + site 0.2.17). Beta 0.1.23 on R2 and llamaboss.com. 0.1.24 with the bundled Python notarized and published 2026-10-13 (R2 + site 0.2.9). 0.1.25 notarized and published 2026-10-15 (R2 + site 0.2.11). 0.1.29 notarized and published 2026-11-12 (R2 + site 0.2.14, Mac-only; Windows still 0.1.27) |
+| 8 | Public Mac release | **Done 2026-10-12**: 0.1.31 notarized and published 2026-12-17 (R2 + site 0.2.18). 0.1.30 notarized and published 2026-12-02 (R2 + site 0.2.17). Beta 0.1.23 on R2 and llamaboss.com. 0.1.24 with the bundled Python notarized and published 2026-10-13 (R2 + site 0.2.9). 0.1.25 notarized and published 2026-10-15 (R2 + site 0.2.11). 0.1.29 notarized and published 2026-11-12 (R2 + site 0.2.14, Mac-only; Windows still 0.1.27) |
 
 ## Implemented for macOS (compiles; runtime verification pending unless noted)
 
@@ -976,15 +976,61 @@ checkout of 8814026; the 9e8b3d3 packages are refused there. Those are kept in
   catalog.json still SHA-256 7CEA378C…. Package
   `Websites/LlamaBoss_Website_v0_2_17_mac_v0_1_30_20261202_104725.zip`, LATEST.json updated.
 
+## Mac 0.1.31 — 2026-12-17
+
+- **Merge** of main be1af9d ("LlamaBoss 0.1.31") as 6777e92. Conflicts: `agent_prompt_builder.cpp`
+  (main's new Windows open text in the `_WIN32` branch; the Mac open text gets the same
+  show-a-folder sentence, Finder) and `tool_grep.cpp` (main's credential-file skip, Mac `kPathSep`).
+  Windows view (`unifdef -D_WIN32 -U__APPLE__`) of both equals main apart from the existing kPathSep refactor.
+- **Tests** (`macos/run_native_tests.zsh`): all 18 standalone targets pass except
+  command_policy_tests (13 PowerShell checks, N/A on the Mac as before); secret_access_guard_tests
+  104/104 (31 new Mac cases), turn_stats_tests and export_metrics_tests 58/58 pass; Tests/ 104/112 =
+  the same 7 `Vars\` separator cases + stale R0_S3.
+- **Credential guard on the Mac** (23de67d, `#ifdef __APPLE__` in `secret_access_guard.h`, Windows view
+  identical to main). Checked against this Mac: secrets.json and chatgpt_accounts.json in
+  `~/Library/Application Support/LlamaBoss/`, `~/.config/gh/hosts.yml`, `~/.aws/credentials`, `~/.netrc`,
+  `~/.docker/config.json`, `~/.cache/huggingface/token`, `~/.ssh/id_*` were already caught. Added for
+  file tools: `Library/Keychains`, SSH private keys of any name in `.ssh/` (all four keys on this Mac —
+  llamaboss_deploy, crownfall_deploy, pc_strata_ed25519, runpod_id_ed25519 — were missed; `.pub`,
+  `config*`, `known_hosts*`, `authorized_keys*` stay readable), `secrets.json.*` copies (the app's own
+  `.unreadable-*.bak`), HF `stored_tokens` and legacy `~/.huggingface/token`. For py/python_run_script:
+  `security find-*-password -w|-g`, `dump-keychain`, `export`, and `/library/keychains/` paths
+  (the zsh evaluator's DetectMacKeychainAccess still runs too).
+- **Version** (6b8fa97): main's LlamaBoss.cpp says 0.1.35 while version.json and the Windows installer
+  are 0.1.31; a Mac-only line keeps the Mac at 0.1.31 (else the update check would skip 0.1.32–0.1.35).
+- **llama.cpp b12974** (sha256 b2667841…, matches GitHub's digest): `llama-server --version` build 12974,
+  commit 72a780e6a. b11429 and its tarball moved to `third_party/dl/superseded/`. libllama registers
+  `qwen4` (b11429 had only `qwen4exp`); `-ot`, `--load-mode`, `--lazy-mode` (main's Qwen4 n-gram path,
+  not platform-fenced) present. No Qwen4 GGUF on this Mac or the AI share, so no Qwen4 load. Gemma 3 1B
+  and Qwen3.5-4B-MTP with the app's exact flags load and answer (MTP 36.1 tok/s, 42/82 drafts
+  accepted); in the app, Qwen3.5-4B-MTP starts on b12974 (ready 2.2 s, native tool smoke test passes).
+- **DMG** `dist/LlamaBoss-0.1.31-macOS.dmg`, 55,674,740 bytes, SHA-256
+  `adb515468fb8049171db717727b81d0f775981f95df04227da2c3fda9bf7212e`, notarized (Accepted, id
+  05ebcc20-ec17-4d42-a6df-39fb12022e74), stapled, Gatekeeper "Notarized Developer ID"; 11 llama files
+  kept. R2 `LlamaBoss_Beta_v0.1.31_macOS.dmg` re-downloaded and hash-matched; share `Releases/Mac/`
+  (+ _SHA256.txt); notes `Releases/notes/0.1.31-mac.md`; log `dist/package-0.1.31.log`.
+- **Site 0.2.18** live 2026-12-17: from LATEST (PC's `..._v0_2_17_win_v0_1_31_20261217_211106.zip`, live
+  identical; v0_2_17/public + PC index.html/version.json rebuilt byte-identical) + `edit_0218_docs.py`
+  (claims checked against be1af9d): New in 0.1.31; tool steps 40; /think + Xhigh + per-model level;
+  scan 8080–8099; /v1; Eject; context panel; export Provider/Thinking sent; credential files (Agent,
+  Privacy, FAQ); Skill export note; "Applies to 0.1.31 for Windows and Mac" on Start here, Interface,
+  Models, Agent, Commands, Projects & Skills, AI providers, Privacy, FAQ (Files, Goals, Settings not
+  re-verified, labels left); Mac 0.1.31 links + `mac_*` (Windows fields unchanged, catalog 7CEA378C…). Preview
+  `site-0-2-18.llamaboss.pages.dev`, production, check.py identical, validate_catalog OK. Package
+  `Websites/LlamaBoss_Website_v0_2_18_mac_v0_1_31_20261217_213416.zip`, LATEST.json updated.
+- **Mac follow-up**: tool output colour codes are stripped only on Windows (`lb_ansi::StripInPlace`
+  sits in the `_WIN32` branches of cmd_executor.cpp and python_runner.cpp). The Mac shell sets
+  TERM=dumb/NO_COLOR=1 but doesn't strip; add the strip to RunOnePosix and the Mac Python path.
+
 ## Next task
 
 1. **Needs the user:** fresh-account test with `/Users/Shared/LlamaBoss-FreshTest` (checklist
    inside): create a standard user account and log in to it.
 2. **Needs the user:** rotate the Cloudflare Pages API token (it was printed into a session
    transcript on 2026-10-13; not sent anywhere else) and update the credentials file on the share.
-3. Site deploys from either side start from `Websites/LATEST.json`. As of 2026-12-02 it names
-   `LlamaBoss_Website_v0_2_17_mac_v0_1_30_20261202_104725.zip` (site 0.2.17, Windows + Mac 0.1.30).
-   The site now has a build: source in `~/Desktop/LlamaBoss_Website_work/v0_2_17/public`, run
+3. Site deploys from either side start from `Websites/LATEST.json`. As of 2026-12-17 it names
+   `LlamaBoss_Website_v0_2_18_mac_v0_1_31_20261217_213416.zip` (site 0.2.18, Windows + Mac 0.1.31).
+   The site has a build: source in `~/Desktop/LlamaBoss_Website_work/v0_2_18/public`, run
    `python3 -I scripts/build.py`, deploy and package `dist/` (the /docs/models table comes from catalog.json).
 4. PC findings for 0.1.26: `## Known issues` in the share's `NEXT_RELEASE.md`.
 5. File-tool boundary cases on the Mac (symlinks, case-sensitive volume), milestone 7.
