@@ -101,6 +101,41 @@ int main()
     fileBlocked("ls", "C:\\Users\\Cesar\\.git-credentials", false);
     fileBlocked("hash", "C:\\Users\\Cesar\\.git-credentials", false);
     fileBlocked("web_fetch_url", "https://example.com/.git-credentials", false);
+#ifdef __APPLE__
+    // macOS locations (2026-12-17 check of a real Mac setup)
+    fileBlocked("read", "/Users/me/Library/Application Support/LlamaBoss/secrets.json", true);
+    fileBlocked("read", "/Users/me/Library/Application Support/LlamaBoss/chatgpt_accounts.json", true);
+    fileBlocked("read", "/Users/me/Library/Application Support/LlamaBoss/secrets.json.unreadable-20261102-044909.bak", true);
+    fileBlocked("copy", "~/Library/Application Support/LlamaBoss/secrets.json.bak-20261015-120020\nx.json", true);
+    fileBlocked("read", "~/Library/Keychains/login.keychain-db", true);
+    fileBlocked("copy", "/Library/Keychains/System.keychain\nx", true);
+    fileBlocked("grep", "password /Users/me/Library/Keychains", true);
+    fileBlocked("read", "~/.ssh/llamaboss_deploy", true);
+    fileBlocked("read", "/Users/me/.ssh/runpod_id_ed25519", true);
+    fileBlocked("copy", "~/.ssh/pc_strata_ed25519\nk.txt", true);
+    fileBlocked("read", "~/.cache/huggingface/stored_tokens", true);
+    fileBlocked("read", "~/.huggingface/token", true);
+    fileBlocked("read", "~/.config/gh/hosts.yml", true);
+    fileBlocked("read", "~/.aws/credentials", true);
+    fileBlocked("read", "~/.docker/config.json", true);
+    fileBlocked("read", "~/Library/Application Support/Google/Chrome/Default/Login Data", true);
+    fileBlocked("py", "subprocess.run([\"security\", \"find-generic-password\", \"-s\", \"github.com\", \"-w\"])", true);
+    fileBlocked("python_run_script", "os.system('/usr/bin/security find-internet-password -gs github.com')", true);
+    fileBlocked("py", "subprocess.run(['security', 'dump-keychain'])", true);
+    fileBlocked("py", "shutil.copy(os.path.expanduser('~/Library/Keychains/login.keychain-db'), 'k')", true);
+    // Must stay allowed on the Mac
+    fileBlocked("read", "~/.ssh/llamaboss_deploy.pub", false);
+    fileBlocked("read", "~/.ssh/config", false);
+    fileBlocked("read", "~/.ssh/known_hosts.old", false);
+    fileBlocked("read", "~/.ssh/authorized_keys", false);
+    fileBlocked("grep", "Host /Users/me/.ssh/", false);
+    fileBlocked("read", "/Users/me/repo/notes.ssh/x", false);
+    fileBlocked("read", "/Users/me/repo/secrets.json.example", false);
+    fileBlocked("read", "~/Library/Application Support/LlamaBoss/endpoints.json", false);
+    fileBlocked("py", "subprocess.run(['security', 'find-generic-password', '-s', 'x'])", false);
+    fileBlocked("py", "subprocess.run(['security', 'find-certificate', '-a'])", false);
+    fileBlocked("read", "/Users/me/repo/library/keychains-notes.md", false);
+#endif
     // Code tools still use the command scan
     fileBlocked("powershell", "Get-Content $env:USERPROFILE\\.git-credentials", true);
     fileBlocked("powershell", "git push", false);

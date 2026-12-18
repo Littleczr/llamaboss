@@ -121,7 +121,29 @@ inline std::string DetectSecretStoreAccess(const std::string& text)
             return "reads the Windows PasswordVault";
         if (w == "cryptunprotectdata")
             return "decrypts DPAPI-protected secrets";
+#ifdef __APPLE__
+        // macOS Keychain CLI from code tools (py, python_run_script):
+        // subprocess.run(["security","find-generic-password","-s","x","-w"]).
+        // -w prints the password, -g prints it to stderr (flags may be
+        // grouped, -gw).  Same rule as DetectMacKeychainAccess in
+        // command_policy_zsh.cpp, which covers the shell tool.
+        if (w == "security" && i + 1 < t.size()) {
+            const std::string& sub = t[i + 1];
+            if (sub == "dump-keychain" || sub == "export")
+                return "reads the macOS Keychain (`security " + sub + "`)";
+            if (sub.rfind("find-", 0) == 0 && sub.find("-password") != std::string::npos) {
+                for (size_t k = i + 2; k < t.size(); ++k)
+                    if (t[k].size() > 1 && t[k][0] == '-' && t[k][1] != '-' &&
+                        t[k].find_first_of("wg") != std::string::npos)
+                        return "reads a password from the macOS Keychain (`security " + sub + "`)";
+            }
+        }
+#endif
     }
+#ifdef __APPLE__
+    if (Contains(slashed, "/library/keychains/"))
+        return "reads the macOS Keychain files (`Library/Keychains`)";
+#endif
 
     // Dotted API names (one token each, so matched as substrings).
     if (Contains(lower, "protecteddata]::unprotect") ||
@@ -228,6 +250,40 @@ inline std::string DetectSecretFileReference(const std::string& text)
             continue;
         return "uses an SSH private key (`" + name + "`)";
     }
+#ifdef __APPLE__
+    // macOS additions (checked 2026-12-17 against a real Mac setup).
+    // The login and System keychains: encrypted, but the whole password
+    // store in one file.
+    if (hasPart("/library/keychains"))
+        return "uses the macOS Keychain files (`Library/Keychains`)";
+    // Copies of LlamaBoss's key store beside it: the app's own
+    // secrets.json.unreadable-<stamp>.bak and manual secrets.json.bak-*.
+    for (size_t pos = s.find("llamaboss/secrets.json."); pos != std::string::npos;
+         pos = s.find("llamaboss/secrets.json.", pos + 1)) {
+        if (pos == 0 || isOpen(s[pos - 1]))
+            return "uses a copy of LlamaBoss's own key store";
+    }
+    // Hugging Face: huggingface_hub keeps every saved token in
+    // stored_tokens; ~/.huggingface/token is the pre-0.10 location.
+    if (hasPart("/huggingface/stored_tokens") || hasPart("/.huggingface/token"))
+        return "uses the Hugging Face access token file";
+    // SSH private keys under any name (deploy keys such as
+    // ~/.ssh/llamaboss_deploy are not id_*).  Everything directly in .ssh
+    // except public halves, config, known_hosts* and authorized_keys*.
+    for (size_t pos = s.find(".ssh/"); pos != std::string::npos;
+         pos = s.find(".ssh/", pos + 1)) {
+        if (pos != 0 && !isOpen(s[pos - 1])) continue;
+        size_t end = pos + 5;
+        while (end < s.size() && !isClose(s[end])) ++end;
+        const std::string name = s.substr(pos + 5, end - (pos + 5));
+        if (name.empty()) continue;
+        if (name.size() >= 4 && name.compare(name.size() - 4, 4, ".pub") == 0) continue;
+        if (name.rfind("config", 0) == 0 || name.rfind("known_hosts", 0) == 0 ||
+            name.rfind("authorized_keys", 0) == 0)
+            continue;
+        return "uses an SSH private key (`" + name + "`)";
+    }
+#endif
     return {};
 }
 
