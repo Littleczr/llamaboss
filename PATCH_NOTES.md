@@ -1,3 +1,35 @@
+# LlamaBoss 0.1.31 - Patch Notes
+
+## Highlights
+
+- **Qwen4 runs at full speed out of the box.** LlamaBoss detects Qwen4's large n-gram table and keeps it off the GPU automatically, so the model no longer spills out of VRAM.
+- **Thinking you can rely on.** A new Xhigh level, a default thinking level per model, and the level you pick is remembered for that model across restarts.
+- **Credential files stay private.** The built-in file tools now refuse credential files, matching what PowerShell and Python already did.
+
+## Models and providers
+
+- Split GGUF models (files ending in -00001-of-0000N) show as one model in the picker and are deleted together.
+- Local Qwen4 uses its own thinking levels (off, low, high, xhigh).
+- Set a default thinking level for each model in the provider window. The level picked on the thinking chip sticks for that model.
+- Custom servers whose address ends in /v1 no longer get a doubled /v1 in the request path.
+- The local server scan checks ports 8080-8099.
+- The Windows installer bundles llama.cpp b12974 (was b12627), which adds Qwen4 support.
+
+## Agent and chat
+
+- OpenRouter chats keep their prompt cache when you send a new message, for every model rather than only Claude, which lowers cost on long chats.
+- Asking the agent to open or show a folder uses the open tool. Launching explorer.exe through PowerShell silently opened Documents instead.
+- PowerShell and Python tool output no longer shows raw color codes, even when a script fails to parse.
+- The edit tool's diff shows only the lines that changed, with the unchanged lines as context.
+
+## Safety
+
+- read, grep, copy, open, edit and the other file tools refuse credential files: git credentials, the GitHub CLI token, LlamaBoss's own key stores, browser password files, Windows credential stores, SSH private keys (public .pub keys still read), and AWS, .netrc, PyPI, Hugging Face and Docker credentials. A folder search skips those files and says so.
+
+## Reliability and diagnostics
+
+- Exported metrics show the thinking level actually sent with each request, and which provider OpenRouter used.
+- The export's Created time is shown in local time, like Exported.
 # LlamaBoss 0.1.30 - Patch Notes
 
 ## Highlights

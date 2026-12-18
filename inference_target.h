@@ -154,6 +154,13 @@ struct InferenceTarget
     // object, the safe default for unresolved targets.
     ReasoningDialect reasoningDialect = ReasoningDialect::OpenRouterStyle;
 
+    // True when the endpoint's base URL host is exactly openrouter.ai
+    // (parsed, lowercased).  The request builder sends OpenRouter's
+    // session_id for these so a conversation stays on one upstream
+    // provider and keeps its prompt cache across turns.  Never set for
+    // custom servers: some reject unknown body fields.
+    bool openRouterHost = false;
+
     // Build the default LOCAL target that reproduces the historical
     // SendMessage(model, apiUrl, ...) behavior exactly: plain http,
     // no auth, OpenAI-compatible path, managed lane. Used by the

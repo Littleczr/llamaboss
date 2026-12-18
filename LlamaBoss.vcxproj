@@ -349,6 +349,7 @@
     <ClInclude Include="tool_call_elision.h" />
     <ClInclude Include="elision_budget.h" />
     <ClInclude Include="export_metrics.h" />
+    <ClInclude Include="ansi_strip.h" />
     <ClInclude Include="copy_line_fold.h" />
     <ClInclude Include="progress_output_fold.h" />
     <ClInclude Include="python_resources.h" />

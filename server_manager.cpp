@@ -1897,10 +1897,55 @@ static std::string ResolveBundleDraft(const wxString& bundleDir,
     return "";
 }
 
+// ── Internal: split-model (gguf-split) filename helpers ──────────
+// A model shipped as "<name>-00001-of-00002.gguf" + "-00002-of-00002"
+// is ONE model: llama-server takes part 1 and finds the rest itself.
+static GgufSplitName SplitNameOf(const wxString& filename)
+{
+    return ParseGgufSplitName(std::string(filename.ToUTF8().data()));
+}
+
+// Part 2+ of a split model.  Never a model of its own in the list.
+static bool IsNonFirstSplitPart(const wxString& filename)
+{
+    const GgufSplitName s = SplitNameOf(filename);
+    return s.isSplit && s.index != 1;
+}
+
+// If `weights` is exactly one complete split set (every part 1..N of
+// the same prefix, nothing else), collapse it to part 1 and return
+// true.  Anything else — a missing part, a stray extra weight, two
+// different sets — is left alone and stays ambiguous.
+static bool CollapseCompleteSplitSet(std::vector<wxString>& weights)
+{
+    if (weights.size() < 2) return false;
+
+    const GgufSplitName first = SplitNameOf(weights[0]);
+    if (!first.isSplit || first.count != static_cast<int>(weights.size()))
+        return false;
+    const std::string prefix = LbLowerAscii(first.prefix);
+
+    std::vector<bool> seen(static_cast<size_t>(first.count) + 1, false);
+    wxString part1;
+    for (const wxString& w : weights) {
+        const GgufSplitName s = SplitNameOf(w);
+        if (!s.isSplit || s.count != first.count ||
+            LbLowerAscii(s.prefix) != prefix ||
+            seen[static_cast<size_t>(s.index)])
+            return false;
+        seen[static_cast<size_t>(s.index)] = true;
+        if (s.index == 1) part1 = w;
+    }
+    // count == size and no duplicates, so every index 1..N is present.
+    weights.assign(1, part1);
+    return true;
+}
+
 // ── Internal: scan a single bundle subfolder ─────────────────────
 // Returns a ModelEntry if the folder contains exactly one non-mmproj
 // .gguf. Returns an empty entry (ggufPath empty) otherwise — skip it.
-// Bundles with multiple .gguf weights are ambiguous and unsupported.
+// Bundles with multiple .gguf weights are ambiguous and unsupported,
+// except one complete split set, which is one model (part 1 is used).
 static ServerManager::ModelEntry ScanBundle(const wxString& bundleDir,
                                             const wxString& bundleName)
 {
@@ -1924,8 +1969,14 @@ static ServerManager::ModelEntry ScanBundle(const wxString& bundleDir,
     }
 
     // Valid bundle: exactly one weight file. Zero = empty folder, skip.
-    // More than one = ambiguous; we'd have to guess and we don't.
+    // More than one = ambiguous; we'd have to guess and we don't —
+    // unless they are all the parts of one split model.
+    CollapseCompleteSplitSet(weights);
     if (weights.size() != 1) return entry;
+
+    // A lone part 2+ (part 1 deleted or never downloaded) is not a
+    // loadable model.  llama-server would reject it anyway.
+    if (IsNonFirstSplitPart(weights[0])) return entry;
 
     entry.ggufPath    = (bundleDir + wxFILE_SEP_PATH + weights[0]).ToUTF8().data();
     entry.displayName = bundleName.ToUTF8().data();
@@ -1975,7 +2026,7 @@ std::vector<ServerManager::ModelEntry> ServerManager::ScanModels()
         wxString filename;
         bool foundFile = dir.GetFirst(&filename, "*.gguf", wxDIR_FILES);
         while (foundFile) {
-            if (!IsMmprojFilename(filename)) {
+            if (!IsMmprojFilename(filename) && !IsNonFirstSplitPart(filename)) {
                 wxString fullPath = root + wxFILE_SEP_PATH + filename;
                 ModelEntry e;
                 e.ggufPath = fullPath.ToUTF8().data();
@@ -1993,7 +2044,7 @@ std::vector<ServerManager::ModelEntry> ServerManager::ScanModels()
         wxString filename;
         bool foundFile = dir.GetFirst(&filename, "*.gguf", wxDIR_FILES);
         while (foundFile) {
-            if (!IsMmprojFilename(filename)) {
+            if (!IsMmprojFilename(filename) && !IsNonFirstSplitPart(filename)) {
                 wxString fullPath = root + wxFILE_SEP_PATH + filename;
                 ModelEntry e;
                 e.ggufPath = fullPath.ToUTF8().data();
@@ -2408,6 +2459,26 @@ bool ServerManager::StartServer(const std::string& ggufPath, const ServerConfig&
 
     if (config.threads > 0)
         cmd << " -t " << config.threads;
+
+    // ── Per-layer n-gram embedding table (Qwen4-class) ───────────
+    // Qwen4 GGUFs ship a large lookup table (tensor
+    // "per_layer_token_embd") — for Qwen4-35B-A3B UD-Q4_K_XL it is the
+    // whole 11.5 GB second split part.  It is read a few rows per token,
+    // so it belongs in system RAM / the page cache, not VRAM: with
+    // -ngl all, llama.cpp would otherwise try to put ~36 GB on a 32 GB
+    // card and spill into shared memory.  With these flags the 5090
+    // measured ~25-27 GB VRAM and ~180-220 tok/s (20261204).  Flags are
+    // Unsloth's recommended set, verified on bundled b12974.  Detection reads tensor names across every
+    // split part (the table lives in part 2); no table → no flags.
+    if (GgufAnyTensorNameContains(ggufPath, "per_layer_token_embd")) {
+        cmd << " -ot per_layer_token_embd=CPU --load-mode mmap --lazy-mode on";
+        if (m_logger) {
+            m_logger->information(
+                "ngram: per_layer_token_embd table detected; keeping it on "
+                "CPU (-ot per_layer_token_embd=CPU --load-mode mmap "
+                "--lazy-mode on)");
+        }
+    }
 
     std::string launchMmproj;
 

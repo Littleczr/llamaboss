@@ -11,6 +11,7 @@
 #include "widgets.h"   // ApplyDialogThemeRecursive, ApplyDarkTitleBar
 #include "lb_project_ui_actions.h"
 #include "path_safety.h"
+#include "gguf_metadata.h"      // split-model parts (delete removes every part)
 #include "model_downloader.h"   // DownloadThread, ProbeModelUrl, download events
 #include "model_url.h"          // pasted-link parsing (pure, unit-tested)
 #include "ui_event_post.h"
@@ -531,11 +532,25 @@ void ModelManagerDialog::OnDeleteClicked(wxCommandEvent&)
         return;
     }
 
+    // A split model ("-00001-of-00002.gguf" + part 2) is listed once,
+    // by part 1, but is several files on disk.  Delete them together:
+    // leaving part 2 behind would strand gigabytes and, in a bundle,
+    // leave a lone part that is not a loadable model.
+    std::vector<wxString> partPaths;
+    for (const std::string& p : GgufSplitPartPaths(modelPath)) {
+        const wxString pw = wxString::FromUTF8(p);
+        if (wxFileExists(pw)) partPaths.push_back(pw);
+    }
+    if (partPaths.empty()) partPaths.push_back(modelPathWx);
+
     wxString confirm = "Delete \"";
     confirm += displayName;
-    confirm += "\"?\n\nFile: ";
-    confirm += modelPathWx;
-    confirm += "\n\n";
+    confirm += partPaths.size() > 1 ? "\"?\n\nFiles:\n" : "\"?\n\nFile: ";
+    for (const wxString& pw : partPaths) {
+        confirm += pw;
+        confirm += "\n";
+    }
+    confirm += "\n";
     if (IsConfiguredModelPath(modelPath)) {
         confirm +=
             "This model is currently selected/configured for LlamaBoss. "
@@ -548,7 +563,11 @@ void ModelManagerDialog::OnDeleteClicked(wxCommandEvent&)
         return;
     }
 
-    if (wxRemoveFile(modelPathWx)) {
+    bool allRemoved = true;
+    for (const wxString& pw : partPaths)
+        if (wxFileExists(pw) && !wxRemoveFile(pw)) allRemoved = false;
+
+    if (allRemoved) {
         wxString status = "Deleted: ";
         status += displayName;
         m_statusText->SetLabel(status);

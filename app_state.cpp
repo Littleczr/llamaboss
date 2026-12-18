@@ -578,6 +578,59 @@ void AppState::SetLastSelection(const std::string& selection)
         m_logger->information("Last selection saved: " + selection);
 }
 
+// ── Remembered thinking level per model ───────────────────────────
+// One entry per model under [ModelThinking].  Config entry names must
+// avoid path separators, so the key is reduced to a readable stem plus a
+// 64-bit FNV-1a hash of the full normalized key.
+
+namespace {
+std::string ModelThinkingEntryName(const std::string& modelKey)
+{
+    uint64_t h = 1469598103934665603ull;
+    for (unsigned char c : modelKey) { h ^= c; h *= 1099511628211ull; }
+    std::string stem;
+    const size_t slash = modelKey.find_last_of("\\/");
+    for (char c : modelKey.substr(slash == std::string::npos ? 0 : slash + 1)) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))
+            stem += c;
+        else if (!stem.empty() && stem.back() != '_')
+            stem += '_';
+        if (stem.size() >= 40) break;
+    }
+    char hex[17];
+    std::snprintf(hex, sizeof(hex), "%016llx", (unsigned long long)h);
+    return "ModelThinking/" + stem + "_" + hex;
+}
+} // namespace
+
+std::string AppState::GetModelThinking(const std::string& modelKey) const
+{
+    if (modelKey.empty()) return std::string();
+    const std::string entry = ModelThinkingEntryName(modelKey);
+    auto it = m_modelThinkingCache.find(entry);
+    if (it != m_modelThinkingCache.end()) return it->second;
+    wxFileConfig cfg(CONFIG_APP_NAME);
+    wxString value;
+    cfg.Read(wxString::FromUTF8(entry.c_str()), &value);
+    const std::string token = std::string(value.ToUTF8().data());
+    m_modelThinkingCache[entry] = token;
+    return token;
+}
+
+void AppState::SetModelThinking(const std::string& modelKey, const std::string& token)
+{
+    if (modelKey.empty()) return;
+    const std::string entry = ModelThinkingEntryName(modelKey);
+    auto it = m_modelThinkingCache.find(entry);
+    if (it != m_modelThinkingCache.end() && it->second == token) return;
+    m_modelThinkingCache[entry] = token;
+    wxFileConfig cfg(CONFIG_APP_NAME);
+    const wxString name = wxString::FromUTF8(entry.c_str());
+    if (token.empty()) cfg.DeleteEntry(name, /*bDeleteGroupIfEmpty*/ true);
+    else               cfg.Write(name, wxString::FromUTF8(token.c_str()));
+    cfg.Flush();
+}
+
 // ── Collapsed project sections in the sidebar ──────────────────────
 //
 // Stored as a single comma-separated string under "CollapsedProjects".

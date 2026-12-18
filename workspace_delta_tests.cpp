@@ -211,6 +211,36 @@ int main()
               "wildcard hint: silent with implicit path");
     }
 
+    // ── ps_command_hints: explorer.exe /select from the tool ──
+    {
+        using ps_command_hints::ExplorerSelectHint;
+        // Exact command Qwen4 and Qwen3.8 ran (20261204) -> Documents opened.
+        std::string h = ExplorerSelectHint(
+            "explorer.exe /select,\"C:\\Users\\Cesar\\LlamaBoss\\Chats\\2026-12-04_x\\"
+            "Workspace\\sky-strike-1942.html\"");
+        CHECK(!h.empty(), "explorer hint: fires on transcript /select command");
+        CHECK(h.find("open tool") != std::string::npos,
+              "explorer hint: points at the open tool");
+        CHECK(!ExplorerSelectHint("EXPLORER /SELECT,C:\\x\\y.txt").empty(),
+              "explorer hint: case-insensitive, no .exe");
+        CHECK(!ExplorerSelectHint(
+                  "explorer.exe /select,\"C:\\a\\b.html\"; Start-Sleep -Seconds 3").empty(),
+              "explorer hint: fires when other statements follow");
+
+        // Measured-good or unrelated forms must stay silent.
+        CHECK(ExplorerSelectHint(
+                  "Start-Process explorer.exe -ArgumentList '/select,\"C:\\a\\b.html\"'").empty(),
+              "explorer hint: silent for Start-Process (measured OK)");
+        CHECK(ExplorerSelectHint(
+                  "explorer.exe \"C:\\Users\\Cesar\\Workspace\"").empty(),
+              "explorer hint: silent for plain folder open (measured OK)");
+        CHECK(ExplorerSelectHint(
+                  "Get-ChildItem C:\\Windows\\explorer.exe | Select-Object Length").empty(),
+              "explorer hint: silent without /select");
+        CHECK(ExplorerSelectHint("Get-Process explorerplus").empty(),
+              "explorer hint: token match only");
+    }
+
     // The -Include hint must not suggest adding -Recurse to a \* path.
     {
         std::string hint = ps_command_hints::GetChildItemIncludeHint(

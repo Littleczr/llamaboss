@@ -2,7 +2,9 @@
 //
 // Minimal GGUF v2/v3 metadata reader.  Walks the KV region of the
 // header looking for `{arch}.nextn_predict_layers` and returns its
-// integer value.  Everything else is skipped by type — including
+// integer value; GgufAnyTensorNameContains walks on into the tensor
+// info table to match tensor names (across every part of a split
+// model).  Everything else is skipped by type — including
 // the tokenizer vocabulary arrays, which is why string arrays must
 // be skipped element-by-element (each element carries its own u64
 // length prefix; there is no aggregate byte count to seek past).
@@ -26,6 +28,14 @@
 #include "gguf_metadata.h"
 
 #include "lb_windows.h"
+
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <mutex>
+
+#include "reasoning_policy.h"   // ParseTemplateEffortLevels
 
 namespace {
 
@@ -156,20 +166,207 @@ std::ifstream OpenBinary(const std::string& pathUtf8)
 #endif
 }
 
+// Magic, version, tensor count, KV count.  False on anything off.
+bool ReadHeader(std::ifstream& f, uint64_t& tensorCount, uint64_t& kvCount)
+{
+    uint32_t magic = 0, version = 0;
+    if (!ReadU32(f, magic) || magic != 0x46554747u) return false;   // 'GGUF'
+    if (!ReadU32(f, version) || version < 2 || version > 3) return false;
+    if (!ReadU64(f, tensorCount) || !ReadU64(f, kvCount)) return false;
+    return kvCount <= kMaxKvCount;
+}
+
+// Tensor info table (follows the KV region):
+//   string name        (u64 len + bytes)
+//   u32    n_dims
+//   u64    dims[n_dims]
+//   u32    ggml_type
+//   u64    data offset
+constexpr uint64_t kMaxTensorCount   = 1ull << 20;
+constexpr uint64_t kMaxTensorNameLen = 4096;   // ggml caps names at 64
+constexpr uint32_t kMaxTensorDims    = 8;      // ggml uses 4
+
+// One file: true only if a tensor name containing `needle` was read.
+bool FileHasTensorNameContaining(const std::string& pathUtf8,
+                                 const std::string& needle)
+{
+    std::ifstream f = OpenBinary(pathUtf8);
+    if (!f.is_open()) return false;
+
+    uint64_t tensorCount = 0, kvCount = 0;
+    if (!ReadHeader(f, tensorCount, kvCount)) return false;
+    if (tensorCount > kMaxTensorCount) return false;
+
+    std::string key;
+    for (uint64_t i = 0; i < kvCount; ++i) {
+        uint64_t keyLen = 0;
+        if (!ReadU64(f, keyLen) || keyLen == 0 || keyLen > kMaxKeyLen) return false;
+        key.resize(static_cast<size_t>(keyLen));
+        if (!ReadRaw(f, key.data(), static_cast<size_t>(keyLen))) return false;
+        uint32_t type = 0;
+        if (!ReadU32(f, type)) return false;
+        if (!SkipValue(f, type, 0)) return false;
+    }
+
+    std::string name;
+    for (uint64_t i = 0; i < tensorCount; ++i) {
+        uint64_t nameLen = 0;
+        if (!ReadU64(f, nameLen) || nameLen == 0 || nameLen > kMaxTensorNameLen)
+            return false;
+        name.resize(static_cast<size_t>(nameLen));
+        if (!ReadRaw(f, name.data(), static_cast<size_t>(nameLen))) return false;
+        if (name.find(needle) != std::string::npos) return true;
+
+        uint32_t nDims = 0;
+        if (!ReadU32(f, nDims) || nDims > kMaxTensorDims) return false;
+        // dims (u64 each) + ggml_type (u32) + offset (u64)
+        if (!SkipBytes(f, static_cast<uint64_t>(nDims) * 8 + 4 + 8)) return false;
+    }
+    return false;
+}
+
+bool AllDigits(const std::string& s, size_t pos, size_t n)
+{
+    for (size_t i = pos; i < pos + n; ++i)
+        if (s[i] < '0' || s[i] > '9') return false;
+    return true;
+}
+
+bool EqualsNoCaseAscii(const std::string& s, size_t pos, const char* lit)
+{
+    const size_t n = std::strlen(lit);
+    if (pos + n > s.size()) return false;
+    for (size_t i = 0; i < n; ++i) {
+        char c = s[pos + i];
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        if (c != lit[i]) return false;
+    }
+    return true;
+}
+
 } // namespace
+
+GgufSplitName ParseGgufSplitName(const std::string& name)
+{
+    // "<prefix>-NNNNN-of-MMMMM.gguf": 15-char marker + 5-char extension.
+    GgufSplitName r;
+    constexpr size_t kMarker = 15, kExt = 5;
+    if (name.size() <= kMarker + kExt) return r;   // needs a non-empty prefix
+
+    const size_t extPos = name.size() - kExt;
+    const size_t m      = extPos - kMarker;        // start of "-NNNNN-of-MMMMM"
+    if (!EqualsNoCaseAscii(name, extPos, ".gguf")) return r;
+    if (name[m] != '-' || !EqualsNoCaseAscii(name, m + 6, "-of-")) return r;
+    if (!AllDigits(name, m + 1, 5) || !AllDigits(name, m + 10, 5)) return r;
+
+    const int index = std::stoi(name.substr(m + 1, 5));
+    const int count = std::stoi(name.substr(m + 10, 5));
+    if (index < 1 || count < 1 || index > count) return r;
+
+    r.isSplit = true;
+    r.index   = index;
+    r.count   = count;
+    r.prefix  = name.substr(0, m);
+    r.tail    = name.substr(m + 6, 9);
+    r.ext     = name.substr(extPos);
+    return r;
+}
+
+std::vector<std::string> GgufSplitPartPaths(const std::string& pathUtf8)
+{
+    const GgufSplitName s = ParseGgufSplitName(pathUtf8);
+    if (!s.isSplit) return { pathUtf8 };
+
+    std::vector<std::string> parts;
+    parts.reserve(static_cast<size_t>(s.count));
+    for (int i = 1; i <= s.count; ++i) {
+        char num[16];
+        std::snprintf(num, sizeof(num), "%05d", i);
+        parts.push_back(s.prefix + "-" + num + s.tail + s.ext);
+    }
+    return parts;
+}
+
+bool GgufAnyTensorNameContains(const std::string& ggufPathUtf8,
+                               const std::string& needle)
+{
+    if (needle.empty()) return false;
+    for (const std::string& part : GgufSplitPartPaths(ggufPathUtf8))
+        if (FileHasTensorNameContaining(part, needle)) return true;
+    return false;
+}
+
+std::string GgufChatTemplate(const std::string& ggufPathUtf8)
+{
+    std::ifstream f = OpenBinary(ggufPathUtf8);
+    if (!f.is_open()) return std::string();
+
+    uint64_t tensorCount = 0, kvCount = 0;
+    if (!ReadHeader(f, tensorCount, kvCount)) return std::string();
+
+    std::string key;
+    for (uint64_t i = 0; i < kvCount; ++i) {
+        uint64_t keyLen = 0;
+        if (!ReadU64(f, keyLen) || keyLen == 0 || keyLen > kMaxKeyLen) return std::string();
+        key.resize(static_cast<size_t>(keyLen));
+        if (!ReadRaw(f, key.data(), static_cast<size_t>(keyLen))) return std::string();
+
+        uint32_t type = 0;
+        if (!ReadU32(f, type)) return std::string();
+
+        if (type == GGUF_STRING && key == "tokenizer.chat_template") {
+            uint64_t len = 0;
+            if (!ReadU64(f, len) || len > kMaxStringLen) return std::string();
+            std::string value(static_cast<size_t>(len), '\0');
+            if (len > 0 && !ReadRaw(f, value.data(), static_cast<size_t>(len)))
+                return std::string();
+            return value;
+        }
+
+        if (!SkipValue(f, type, 0)) return std::string();
+    }
+    return std::string();   // no built-in template
+}
+
+std::vector<std::string> GgufTemplateEffortLevels(const std::string& ggufPathUtf8)
+{
+    // Keyed by path + file size, so a re-downloaded model at the same
+    // path is read again.  Failures are cached too (as empty): a missing
+    // or odd file must not be re-walked on every send.
+    struct Entry { uint64_t size = 0; std::vector<std::string> levels; };
+    static std::mutex mu;
+    static std::map<std::string, Entry> cache;
+
+    uint64_t size = 0;
+    {
+        std::ifstream f = OpenBinary(ggufPathUtf8);
+        if (f.is_open()) {
+            f.seekg(0, std::ios::end);
+            const std::streamoff end = f.tellg();
+            if (end > 0) size = static_cast<uint64_t>(end);
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        auto it = cache.find(ggufPathUtf8);
+        if (it != cache.end() && it->second.size == size) return it->second.levels;
+    }
+    Entry e;
+    e.size = size;
+    if (size > 0)
+        e.levels = lb_reasoning::ParseTemplateEffortLevels(GgufChatTemplate(ggufPathUtf8));
+    std::lock_guard<std::mutex> lock(mu);
+    cache[ggufPathUtf8] = e;
+    return e.levels;
+}
 
 int GgufNextnPredictLayers(const std::string& ggufPathUtf8)
 {
     std::ifstream f = OpenBinary(ggufPathUtf8);
     if (!f.is_open()) return 0;
 
-    uint32_t magic = 0, version = 0;
-    if (!ReadU32(f, magic) || magic != 0x46554747u) return 0;   // 'GGUF'
-    if (!ReadU32(f, version) || version < 2 || version > 3) return 0;
-
     uint64_t tensorCount = 0, kvCount = 0;
-    if (!ReadU64(f, tensorCount) || !ReadU64(f, kvCount)) return 0;
-    if (kvCount > kMaxKvCount) return 0;
+    if (!ReadHeader(f, tensorCount, kvCount)) return 0;
 
     std::string key;
     for (uint64_t i = 0; i < kvCount; ++i) {

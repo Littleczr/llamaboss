@@ -78,6 +78,20 @@ struct TurnStats
     // finish_reason: LlamaBoss left the stream before the server sent them.
     bool stoppedForRepetition = false;
 
+    // The reasoning control the final request body carried, as read back
+    // by lb_reasoning::DescribeSentReasoning (reasoning_wire.h):
+    // "reasoning_effort=xhigh", "reasoning.effort=high",
+    // "enable_thinking=true", "default" (nothing sent), ...  Empty for
+    // rows logged by older builds.  turn_stats.tsv column reasoning_sent.
+    std::string reasoningSent;
+
+    // Upstream provider that served the request, as OpenRouter reports it
+    // on its stream chunks ("Google", "Google AI Studio", "Anthropic",
+    // ...).  Empty for every other lane.  A provider change between
+    // requests explains a prompt-cache drop: each provider has its own
+    // cache.  turn_stats.tsv column provider.
+    std::string provider;
+
     // Generation speed read back from turn_stats.tsv (FromTsvRow) for a
     // remote reply, whose speed is derived from per-token times the log
     // doesn't keep.  -1 for live replies.
@@ -187,6 +201,10 @@ struct TurnStats
             if (reasoningTokens > 0)
                 s += dot + FormatCount(reasoningTokens) + " reasoning";
         }
+        if (!reasoningSent.empty()) {
+            if (!s.empty()) s += dot;
+            s += "sent " + reasoningSent;
+        }
         return s;
     }
 
@@ -199,7 +217,8 @@ struct TurnStats
                "\tserver_prompt_n\tserver_cache_n\tserver_predicted_n"
                "\tserver_prompt_ms\tserver_predicted_ms\tmodel_remote"
                "\tcache_write_tokens\tcost_usd\tfinish_reason"
-               "\tthink_bytes\treply_bytes\ttool_calls\tstopped_by";
+               "\tthink_bytes\treply_bytes\ttool_calls\tstopped_by"
+               "\treasoning_sent\tprovider";
     }
 
     std::string TsvRow(const std::string& time, const std::string& model) const
@@ -216,6 +235,10 @@ struct TurnStats
         for (char& c : m) if (c == '\t' || c == '\n' || c == '\r') c = ' ';
         std::string fin = finishReason;
         for (char& c : fin) if (c == '\t' || c == '\n' || c == '\r') c = ' ';
+        std::string sent = reasoningSent;
+        for (char& c : sent) if (c == '\t' || c == '\n' || c == '\r') c = ' ';
+        std::string prov = provider;
+        for (char& c : prov) if (c == '\t' || c == '\n' || c == '\r') c = ' ';
 
         return time + '\t' + m + '\t' +
                cnt(promptTokens) + '\t' + cnt(completionTokens) + '\t' +
@@ -232,7 +255,8 @@ struct TurnStats
                cnt(cacheWriteTokens) + '\t' + num(costUsd, "%.6f") + '\t' +
                fin + '\t' + cnt(thinkBytes) + '\t' + cnt(replyBytes) + '\t' +
                (toolCalls < 0 ? std::string() : std::to_string(toolCalls)) + '\t' +
-               (stoppedForRepetition ? "repetition" : "");
+               (stoppedForRepetition ? "repetition" : "") + '\t' +
+               sent + '\t' + prov;
     }
 
     // ── Reading turn_stats.tsv back (HUD after loading an old chat) ──
@@ -293,6 +317,8 @@ struct TurnStats
         out.toolCalls          = static_cast<int>(L("tool_calls"));
         if (const std::string* sb = col("stopped_by"))
             out.stoppedForRepetition = (*sb == "repetition");
+        if (const std::string* rs = col("reasoning_sent")) out.reasoningSent = *rs;
+        if (const std::string* pv = col("provider")) out.provider = *pv;
         out.firstByteMs        = D("first_byte_ms");
         out.firstTokenMs       = D("first_token_ms");
         out.totalMs            = D("total_ms");

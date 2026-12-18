@@ -26,6 +26,7 @@
 #include "ui_event_post.h"
 
 #include "progress_output_fold.h" // collapse \r progress bars (tqdm, pip)
+#include "ansi_strip.h"           // drop terminal colour codes (pip, rich, colorama)
 #include "python_resources.h"     // built-in helper scripts (RCDATA)
 
 #include "lb_windows.h"
@@ -2702,6 +2703,12 @@ private:
         // enough to let malformed bytes flow straight into llama-server JSON.
         result.stdoutText = NormalizeProcessOutputUtf8(result.stdoutText);
         result.stderrText = NormalizeProcessOutputUtf8(result.stderrText);
+
+        // Terminal escape codes (pip, rich, colorama, coloured tracebacks):
+        // invisible ESC plus "[31m" clutter in the tool card and the model's
+        // context.  Before the progress fold, which reads line content.
+        lb_ansi::StripInPlace(result.stdoutText);
+        lb_ansi::StripInPlace(result.stderrText);
 
         // tqdm/pip/huggingface_hub progress bars redraw with bare '\r' on
         // stderr.  Collapse to the final frame; progress-only stderr moves

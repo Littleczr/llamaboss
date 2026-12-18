@@ -4005,7 +4005,7 @@ std::vector<ToolSpec> BuildBuiltinSpecs()
     }
 
     add(tool_names::kOpen,
-        "Open/play/view a file or fuzzy-match against recent listings. Safe media and .html/.htm pages launch in the user's default app or browser; other text/code files are read into the chat.",
+        "Open/play/view a file or fuzzy-match against recent listings. Safe media and .html/.htm pages launch in the user's default app or browser; other text/code files are read into the chat. Given a FOLDER path, opens that folder in File Explorer -- use this whenever the user wants to see a folder or where a file is (pass the containing folder); never run explorer.exe through powershell for that.",
         kSchemaOpen,
         ReadOnlySafety("Read-only open/view flow. Executable/scriptable files are blocked."),
         ValOpen, DoOpen);

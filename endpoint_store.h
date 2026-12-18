@@ -91,6 +91,15 @@ public:
         // what the server accepts.  Persisted as "context_limit" only
         // when set.
         int contextLimit = 0;
+
+        // Remembered thinking level: the level new chats on this model
+        // start with ("off", "on", "low", "medium", "high" or "xhigh";
+        // empty = Auto).  Set by the provider dialog's THINKING and
+        // updated whenever a level is picked on the thinking chip for
+        // this model.  It only seeds new chats -- a chat on Auto still
+        // sends nothing.  Persisted as "default_thinking" only when set;
+        // an older build ignores the field.
+        std::string defaultThinking;
     };
 
     // How the API key is presented on the wire.
@@ -149,6 +158,19 @@ public:
 
     EndpointStore() = default;
     ~EndpointStore() = default;
+
+    // Model::defaultThinking vocabulary: lowercase "off", "on", "low",
+    // "medium", "high" or "xhigh".  Anything else (including "auto" and
+    // empty) means no default and returns "".
+    static std::string NormalizeThinkingToken(std::string token)
+    {
+        for (char& c : token)
+            if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+        static const char* const known[] = { "off", "on", "low", "medium", "high", "xhigh" };
+        for (const char* k : known)
+            if (token == k) return token;
+        return std::string();
+    }
 
     // Absolute path to endpoints.json (creates the parent dir on first
     // call; never creates the file itself).

@@ -290,6 +290,12 @@ bool EndpointStore::Load()
                                 if (n >= 4096 && n <= 2097152) model.contextLimit = (int)n;
                             } catch (...) { /* not a number — use the default */ }
                         }
+                        if (mo->has("default_thinking")) {
+                            try {
+                                model.defaultThinking = EndpointStore::NormalizeThinkingToken(
+                                    mo->getValue<std::string>("default_thinking"));
+                            } catch (...) { /* not a string - no default */ }
+                        }
                         ep.models.push_back(std::move(model));
                     }
                 }
@@ -357,6 +363,8 @@ bool EndpointStore::Save()
             if (m.noTools)     mo->set("no_tools", true);
             if (!m.showInPicker) mo->set("show_in_picker", false);
             if (m.contextLimit > 0) mo->set("context_limit", m.contextLimit);
+            const std::string thinking = EndpointStore::NormalizeThinkingToken(m.defaultThinking);
+            if (!thinking.empty()) mo->set("default_thinking", thinking);
             models->add(mo);
         }
         obj->set("models", models);
@@ -507,6 +515,21 @@ bool EndpointStore::ResolveTarget(const std::string&  endpointId,
     // ("api.openai.com.evil.example") or a path that merely contains
     // the string does NOT.
     {
+        std::string host = ep->baseUrl;
+        {
+            const size_t scheme = host.find("://");
+            if (scheme != std::string::npos) host.erase(0, scheme + 3);
+            const size_t cut = host.find_first_of("/?#");
+            if (cut != std::string::npos) host.erase(cut);
+            const size_t at = host.rfind('@');           // strip userinfo
+            if (at != std::string::npos) host.erase(0, at + 1);
+            const size_t port = host.rfind(':');         // strip port
+            if (port != std::string::npos) host.erase(port);
+            for (char& c : host)
+                if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+        }
+        t.openRouterHost = (host == "openrouter.ai");
+
         std::string d = ep->reasoningDialect;
         for (char& c : d)
             if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
@@ -520,17 +543,6 @@ bool EndpointStore::ResolveTarget(const std::string&  endpointId,
             // endpoint opt-in only.
             t.reasoningDialect = ReasoningDialect::TemplateKwargs;
         } else {
-            std::string host = ep->baseUrl;
-            const size_t scheme = host.find("://");
-            if (scheme != std::string::npos) host.erase(0, scheme + 3);
-            const size_t cut = host.find_first_of("/?#");
-            if (cut != std::string::npos) host.erase(cut);
-            const size_t at = host.rfind('@');           // strip userinfo
-            if (at != std::string::npos) host.erase(0, at + 1);
-            const size_t port = host.rfind(':');         // strip port
-            if (port != std::string::npos) host.erase(port);
-            for (char& c : host)
-                if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
             if (host == "api.openai.com")
                 t.reasoningDialect = ReasoningDialect::OpenAIStyle;
             // default (struct initializer) stays OpenRouterStyle

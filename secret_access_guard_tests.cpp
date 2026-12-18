@@ -53,6 +53,65 @@ int main()
     blocked("Write-Output 'never store a credential in a file'", false);
     blocked("ToolArgsMayReadSecrets", false);
 
+    // Built-in file tools: credential files named in their path arguments.
+    auto fileBlocked = [](const std::string& tool, const std::string& args, bool want) {
+        const bool got = !DetectSecretAccessForTool(tool, args).empty();
+        const bool ok = got == want;
+        if (!ok) ++fails;
+        std::cout << (ok ? "PASS " : "FAIL ") << (got ? "BLOCK" : "allow")
+                  << " (want " << (want ? "BLOCK" : "allow") << ")  " << tool << ": " << args << "\n";
+    };
+    fileBlocked("read", "C:\\Users\\Cesar\\.git-credentials", true);
+    fileBlocked("read", "%USERPROFILE%\\.git-credentials", true);
+    fileBlocked("read", ".git-credentials", true);
+    fileBlocked("read_range", "1:20\n~/.git-credentials", true);
+    fileBlocked("read_head", "\"C:\\Users\\Cesar\\AppData\\Roaming\\GitHub CLI\\hosts.yml\"", true);
+    fileBlocked("grep", "@context=0\noauth_token\nC:\\Users\\Cesar\\AppData\\Roaming\\GitHub CLI\\hosts.yml", true);
+    fileBlocked("grep", "https:// C:\\Users\\Cesar\\.git-credentials", true);
+    fileBlocked("copy", "C:\\Users\\Cesar\\.git-credentials\ncreds.txt", true);
+    fileBlocked("open", "C:/Users/Cesar/.git-credentials", true);
+    fileBlocked("edit", "C:\\Users\\Cesar\\.git-credentials\n<<<OLD>>>\nx\n<<<NEW>>>\ny", true);
+    fileBlocked("delete", "%USERPROFILE%\\.git-credentials", true);
+    fileBlocked("csv_inspect", "C:\\Users\\Cesar\\.git-credentials", true);
+    fileBlocked("read", "%LOCALAPPDATA%\\LlamaBoss\\secrets.json", true);
+    fileBlocked("copy", "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\Default\\Login Data\nx.db", true);
+    fileBlocked("read", "C:\\Users\\Cesar\\AppData\\Roaming\\Microsoft\\Protect\\S-1-5-21\\key", true);
+    fileBlocked("read", "C:\\Users\\Cesar\\.ssh\\id_ed25519", true);
+    fileBlocked("read", "~/.ssh/id_rsa", true);
+    fileBlocked("copy", "%USERPROFILE%\\.ssh\\id_ecdsa\nkey.txt", true);
+    fileBlocked("read", "C:\\Users\\Cesar\\.aws\\credentials", true);
+    fileBlocked("read", "C:\\Users\\Cesar\\_netrc", true);
+    fileBlocked("read", "~/.netrc", true);
+    fileBlocked("read", "C:\\Users\\Cesar\\.pypirc", true);
+    fileBlocked("read", "C:\\Users\\Cesar\\.cache\\huggingface\\token", true);
+    fileBlocked("read", "C:\\Users\\Cesar\\.docker\\config.json", true);
+    fileBlocked("read", "C:\\Users\\Cesar\\.ssh\\id_ed25519.pub", false);
+    fileBlocked("read", "C:\\Users\\Cesar\\.ssh\\known_hosts", false);
+    fileBlocked("read", "C:\\Users\\Cesar\\.ssh\\config", false);
+    fileBlocked("read", "C:\\repo\\.env", false);
+    fileBlocked("read", "C:\\repo\\docker\\config.json", false);
+    fileBlocked("powershell", "ssh -i $env:USERPROFILE\\.ssh\\id_ed25519 cesar@macmini uptime", false);
+    // Must stay allowed
+    fileBlocked("read", "C:\\repo\\.git-credentials.example", false);
+    fileBlocked("read", "C:\\repo\\docs\\git-credentials.md", false);
+    fileBlocked("grep", "git-credentials C:\\repo\\src", false);
+    fileBlocked("grep", "Login Data C:\\repo", false);
+    fileBlocked("read", "C:\\repo\\secrets.json", false);
+    fileBlocked("read", "C:\\repo\\hosts.yml", false);
+    fileBlocked("ls", "C:\\Users\\Cesar\\.git-credentials", false);
+    fileBlocked("hash", "C:\\Users\\Cesar\\.git-credentials", false);
+    fileBlocked("web_fetch_url", "https://example.com/.git-credentials", false);
+    // Code tools still use the command scan
+    fileBlocked("powershell", "Get-Content $env:USERPROFILE\\.git-credentials", true);
+    fileBlocked("powershell", "git push", false);
+    {
+        const bool ok = ToolArgsNameSecretFiles("read") && ToolArgsNameSecretFiles("grep") &&
+                        ToolArgsNameSecretFiles("copy") && !ToolArgsNameSecretFiles("ls") &&
+                        !ToolArgsNameSecretFiles("hash") && !ToolArgsNameSecretFiles("powershell");
+        if (!ok) ++fails;
+        std::cout << (ok ? "PASS " : "FAIL ") << "file-tool set\n";
+    }
+
     // PowerShell policy: a secret read is REJECTED, not approval-gated.
     {
         const auto d = EvaluatePowerShellCommand("git credential fill");

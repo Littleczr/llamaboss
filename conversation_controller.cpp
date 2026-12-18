@@ -28,6 +28,11 @@
 #include <deque>
 
 #include <Poco/Types.h>
+#include <Poco/DateTime.h>
+#include <Poco/DateTimeFormat.h>
+#include <Poco/DateTimeFormatter.h>
+#include <Poco/DateTimeParser.h>
+#include <Poco/LocalDateTime.h>
 
 wxDEFINE_EVENT(wxEVT_LB_CONVERSATION_SAVE_COMPLETE, wxCommandEvent);
 
@@ -917,6 +922,36 @@ std::string ExportSafeFileName(std::string name)
     return name.empty() ? std::string("conversation") : name;
 }
 
+// created_at is stored as UTC ISO-8601 ("2026-12-18T03:05:21Z"); the
+// export's Exported line is local time, so Created used to read eight
+// hours later than Exported for a chat made minutes before.  Show both in
+// local "YYYY-MM-DD HH:MM"; an unparseable value prints as stored.
+std::string ExportLocalTimestamp(const std::string& iso)
+{
+    // Poco's parser is lenient ("garbage" parses to year -1), so require
+    // the YYYY-MM-DDTHH:MM:SS shape first.
+    auto digit = [&](size_t i) { return iso[i] >= '0' && iso[i] <= '9'; };
+    if (iso.size() < 19 || iso[4] != '-' || iso[7] != '-' ||
+        (iso[10] != 'T' && iso[10] != 't') || iso[13] != ':' || iso[16] != ':' ||
+        !digit(0) || !digit(3) || !digit(5) || !digit(8) || !digit(11) ||
+        !digit(14) || !digit(17))
+        return iso;
+    try {
+        Poco::DateTime dt;
+        int tzd = 0;
+        if (!Poco::DateTimeParser::tryParse(Poco::DateTimeFormat::ISO8601_FORMAT,
+                                            iso, dt, tzd) &&
+            !Poco::DateTimeParser::tryParse(Poco::DateTimeFormat::ISO8601_FRAC_FORMAT,
+                                            iso, dt, tzd))
+            return iso;
+        dt.makeUTC(tzd);
+        const Poco::LocalDateTime local(dt);
+        return Poco::DateTimeFormatter::format(local, "%Y-%m-%d %H:%M");
+    } catch (...) {
+        return iso;
+    }
+}
+
 std::string BuildConversationMarkdown(const ChatHistory& history,
                                       const std::string& fallbackModel)
 {
@@ -929,7 +964,7 @@ std::string BuildConversationMarkdown(const ChatHistory& history,
     if (!fallbackModel.empty())
         md += "- **Model:** " + ServerManager::ModelDisplayName(fallbackModel) + "\n";
     if (!history.GetCreatedAt().empty())
-        md += "- **Created:** " + history.GetCreatedAt() + "\n";
+        md += "- **Created:** " + ExportLocalTimestamp(history.GetCreatedAt()) + "\n";
     md += "- **Exported:** " +
           std::string(wxDateTime::Now().Format("%Y-%m-%d %H:%M").ToUTF8().data()) +
           " from LlamaBoss\n";

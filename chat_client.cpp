@@ -28,6 +28,7 @@
 #include "lb_ssl.h"
 #include "repetition_guard.h"
 #include "completion_outcome.h"  // cut-off finish_reason (length, content_filter)
+#include "reasoning_wire.h"      // what reasoning control the final body carries
 
 // ═══════════════════════════════════════════════════════════════════
 //  Stream limits
@@ -575,6 +576,12 @@ wxThread::ExitCode ChatWorkerThread::Entry()
         if (responsesApi)
             m_requestBody = lb_responses::BuildChatRequest(m_requestBody, chatgptPlan);
 
+        // Record the reasoning control this exact body carries (after the
+        // conversion above), for turn_stats.tsv and the export -- what
+        // was SENT, not what the UI asked for.  Only the field name and
+        // level are kept, never any message content.
+        stats.reasoningSent = lb_reasoning::DescribeSentReasoning(m_requestBody);
+
         // ── Connect to the target's OpenAI-compatible endpoint ──
         // The path comes from the target so an Anthropic-native
         // adapter (future) can redirect to /v1/messages without
@@ -657,6 +664,29 @@ wxThread::ExitCode ChatWorkerThread::Entry()
         if (resp.getStatus() != Poco::Net::HTTPResponse::HTTP_OK) {
             const std::string err = ReadBodyBounded(in, kMaxErrorBodyBytes);
 
+            // A provider that does not know a requested effort level
+            // (typically xhigh on an older model) answers 400/422 and
+            // names the field.  Say which level LlamaBoss sent and how
+            // to step down, instead of leaving only the raw error.
+            std::string effortHint;
+            {
+                const int status = static_cast<int>(resp.getStatus());
+                const std::string level = lb_reasoning::SentEffortLevel(stats.reasoningSent);
+                std::string lower = err;
+                for (char& c : lower)
+                    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+                const bool mentionsReasoning =
+                    lower.find("effort") != std::string::npos ||
+                    lower.find("reasoning") != std::string::npos ||
+                    (!level.empty() && lower.find(level) != std::string::npos);
+                if ((status == 400 || status == 422) && !level.empty() && mentionsReasoning) {
+                    effortHint = "\n\nLlamaBoss sent thinking level \"" + level + "\" (" +
+                        stats.reasoningSent + "). If this model or provider doesn't support "
+                        "that level, pick a lower one on the thinking chip, or change this "
+                        "model's default Thinking in its provider settings, then send again.";
+                }
+            }
+
             wxCommandEvent* event = new wxCommandEvent(wxEVT_ASSISTANT_ERROR);
             if (chatgptPlan) {
                 // A rejected token must not be reused by the next send:
@@ -666,11 +696,11 @@ wxThread::ExitCode ChatWorkerThread::Entry()
                     lb_chatgpt::Auth::Get().InvalidateAccessToken(m_target.chatgptAccount);
                 event->SetString(wxString::FromUTF8(
                     lb_chatgpt::DescribePlanHttpError(
-                        static_cast<int>(resp.getStatus()), err)));
+                        static_cast<int>(resp.getStatus()), err) + effortHint));
             } else {
                 event->SetString(wxString::FromUTF8(
                     "API Error (" + std::to_string(resp.getStatus()) + "): "
-                    + resp.getReason() + " - " + err
+                    + resp.getReason() + " - " + err + effortHint
                 ));
             }
             SafeQueueEvent(event);
@@ -919,6 +949,18 @@ wxThread::ExitCode ChatWorkerThread::Entry()
                             stats.serverPredictedPerSec = readNumber(tm, "predicted_per_second");
                         }
                     } catch (...) { /* malformed timings — skip */ }
+                }
+
+                // ── Upstream provider (OpenRouter) ───────────────────
+                // OpenRouter names the provider that served the request on
+                // each chunk; keep the latest.  Logged per request so a
+                // prompt-cache drop can be traced to a provider switch.
+                // Must also run before the choices gate.
+                if (obj->has("provider") && !obj->isNull("provider")) {
+                    try {
+                        const std::string p = obj->getValue<std::string>("provider");
+                        if (!p.empty() && p.size() <= 128) stats.provider = p;
+                    } catch (...) { /* non-string — skip */ }
                 }
 
                 // ── Context meter: capture `usage` when present ──────

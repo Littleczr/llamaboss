@@ -227,4 +227,42 @@ inline std::string GetChildItemWildcardRecurseHint(const std::string& command)
         "-File (keep -Filter / -Include as needed).";
 }
 
+// 3. `explorer.exe /select,"<file>"` run DIRECTLY by LlamaBoss's
+//    PowerShell tool.  Measured 20261204 on Windows 11: the identical
+//    command opens the right folder from a normal console (also through
+//    -NoProfile -NonInteractive -EncodedCommand), but from the tool's
+//    hidden, job-managed process Explorer opens the DOCUMENTS folder
+//    instead -- exit 0, no output -- with Qwen4, Qwen3.8 and Basalt
+//    alike.  `Start-Process explorer.exe -ArgumentList '/select,...'`
+//    worked from the tool, but the prompt forbids Start-Process, so the
+//    hint points at the open tool, which opens folders via ShellExecute
+//    on the GUI thread (outside the job).
+//
+//    Scoped to the measured form: an explorer command carrying /select
+//    and not wrapped in Start-Process.  Plain `explorer.exe "<folder>"`
+//    worked from the tool in the same session, so it does not fire.
+//    Callers gate on exit 0 + blank output, which is what Explorer
+//    produces whether or not it opened the right window.
+inline std::string ExplorerSelectHint(const std::string& command)
+{
+    std::string low = detail::LowerAscii(command);
+    if (!detail::ContainsToken(low, "explorer") &&
+        !detail::ContainsToken(low, "explorer.exe")) {
+        return std::string();
+    }
+    if (low.find("/select") == std::string::npos) return std::string();
+    if (detail::ContainsToken(low, "start-process") ||
+        detail::ContainsToken(low, "start")) {
+        return std::string();
+    }
+
+    return
+        "[hint] explorer.exe /select run from this PowerShell tool opens the "
+        "user's DOCUMENTS folder instead of the requested location (measured: "
+        "exit 0, no error, wrong window), so do NOT tell the user the folder "
+        "is open. Call the open tool with the FOLDER path instead (for a "
+        "file, pass the folder that contains it): open shows a folder in "
+        "File Explorer.";
+}
+
 } // namespace ps_command_hints
