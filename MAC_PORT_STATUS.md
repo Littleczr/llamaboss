@@ -1018,6 +1018,13 @@ checkout of 8814026; the 9e8b3d3 packages are refused there. Those are kept in
   re-verified, labels left); Mac 0.1.31 links + `mac_*` (Windows fields unchanged, catalog 7CEA378C…). Preview
   `site-0-2-18.llamaboss.pages.dev`, production, check.py identical, validate_catalog OK. Package
   `Websites/LlamaBoss_Website_v0_2_18_mac_v0_1_31_20261217_213416.zip`, LATEST.json updated.
+- **Version, later the same day** (61caec1): user decision — the next release is 0.1.36 or higher, because
+  Windows 0.1.31 installs report 0.1.35. The Mac 0.1.31 override (6b8fa97) is reverted; the Mac follows
+  main's constant. PC package `Patches/LlamaBoss_Patch_version_0136.zip` (scratch branch
+  `pkg/version-0136` dc81c54 on be1af9d) sets LLAMABOSS_VERSION to 0.1.36 and ships
+  `Assert-LlamaBossVersion.ps1`, the Prepare check (LLAMABOSS_VERSION must equal -Version). The release
+  script isn't on the share, so the user adds the check; the PowerShell self-test wasn't run here
+  (no pwsh), only the same regex in Python. Until the package reaches main, Mac dev builds say 0.1.35.
 - **Mac follow-up**: tool output colour codes are stripped only on Windows (`lb_ansi::StripInPlace`
   sits in the `_WIN32` branches of cmd_executor.cpp and python_runner.cpp). The Mac shell sets
   TERM=dumb/NO_COLOR=1 but doesn't strip; add the strip to RunOnePosix and the Mac Python path.
