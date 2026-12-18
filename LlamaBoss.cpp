@@ -95,7 +95,7 @@
 #include "chat_folders.h"
 
 // ─── Application version ─────────────────────────────────────
-static const char* LLAMABOSS_VERSION = "0.1.30";
+static const char* LLAMABOSS_VERSION = "0.1.35";
 
 // Native menu command ids. Keep above wxID_HIGHEST to avoid collisions
 // with stock wxWidgets commands.
@@ -1050,11 +1050,10 @@ private:
                 if (!m_chatHistory) return;
                 auto* sub = new wxMenu;   // owned by the parent menu
                 BuildThinkingMenu(*sub);
-                // Show the current mode inline, "Thinking (Auto)", so the
-                // setting is readable without opening the submenu.
-                wxString mode = wxString::FromUTF8(
-                    ThinkingModeName(m_chatHistory->GetThinkOverride()));
-                mode = mode.Left(1).Upper() + mode.Mid(1);
+                // Show the current mode inline, "Thinking (Auto)" or
+                // "Thinking (Auto: Xhigh)", so the setting is readable
+                // without opening the submenu.
+                const wxString mode = ThinkingDisplayLabel();
                 menu.AppendSubMenu(sub, "Thinking (" + mode + ")",
                     "Thinking override for this conversation");
             }
@@ -1129,6 +1128,7 @@ private:
                     m_chatHistory->SetActiveReasoningDialect(
                         t.reasoningDialect);
                     m_chatHistory->SetActiveResponsesApi(t.responsesApi);
+                    m_chatHistory->SetActiveOpenRouterHost(t.openRouterHost);
                 }
                 return m_chatClient->SendMessage(t, body, genId);
             },
@@ -1409,6 +1409,7 @@ private:
             if (!m_isClosing && _userInputCtrl) _userInputCtrl->SetFocus();
         });
         _thinkingChip->Bind(wxEVT_UPDATE_UI, [this](wxUpdateUIEvent&) {
+            SyncEmptyChatThinking();
             RefreshThinkingSelector();
         });
         // Hover: the chip lights up on its own (it opens a different menu
@@ -2702,6 +2703,9 @@ private:
                (m_agentController && m_agentController->IsActive());
     }
 
+    // Menu order of the thinking modes (chip popup and the model picker's
+    // "Thinking" submenu).  kThinkingModeCount must match the switch.
+    static constexpr int kThinkingModeCount = 7;
     static bool ThinkingModeAtSelection(int selection, ChatHistory::ThinkOverride& mode)
     {
         using Think = ChatHistory::ThinkOverride;
@@ -2712,21 +2716,57 @@ private:
             case 3: mode = Think::Low;    return true;
             case 4: mode = Think::Medium; return true;
             case 5: mode = Think::High;   return true;
+            case 6: mode = Think::Xhigh;  return true;
             default: return false;
         }
     }
 
     static const char* ThinkingModeName(ChatHistory::ThinkOverride mode)
     {
-        using Think = ChatHistory::ThinkOverride;
-        switch (mode) {
-            case Think::On:     return "on";
-            case Think::Off:    return "off";
-            case Think::Low:    return "low";
-            case Think::Medium: return "medium";
-            case Think::High:   return "high";
-            default:           return "auto";
-        }
+        return ChatHistory::ThinkOverrideToken(mode);
+    }
+
+    // "Xhigh" from "xhigh": the chip / menu spelling of a token.
+    static wxString CapitalizedThinking(const std::string& token)
+    {
+        wxString s = wxString::FromUTF8(token);
+        return s.Left(1).Upper() + s.Mid(1);
+    }
+
+    // The thinking level this conversation's model remembers -- the level
+    // new chats on it start with ("" = Auto).  Cheap: no SecretsStore, and
+    // config reads are cached, so the chip can ask on every UI refresh.
+    std::string ConversationRememberedThinking() const
+    {
+        return m_modelSwitcher ? m_modelSwitcher->ConversationRememberedThinking()
+                               : std::string();
+    }
+
+    // Label for the conversation's thinking mode on the chip and the
+    // model picker's submenu: "Auto", "Low", ... "Xhigh".
+    wxString ThinkingDisplayLabel()
+    {
+        const ChatHistory::ThinkOverride mode = m_chatHistory
+            ? m_chatHistory->GetThinkOverride()
+            : ChatHistory::ThinkOverride::Auto;
+        return CapitalizedThinking(ThinkingModeName(mode));
+    }
+
+    // Sticky thinking: a chat with no messages yet follows its model's
+    // remembered level, so a new chat -- or an empty one switched to
+    // another model -- starts where that model was last set.  Once the
+    // first message is in, the chat keeps its own level (and saves it).
+    // Picking a level stores it for the model too (SetConversationThinking),
+    // so an empty chat never drifts from what the user just chose.
+    void SyncEmptyChatThinking()
+    {
+        if (!m_chatHistory || !m_modelSwitcher || m_isClosing) return;
+        if (!m_chatHistory->IsEmpty()) return;   // empty = no turn can be running
+        ChatHistory::ThinkOverride want = ChatHistory::ThinkOverride::Auto;
+        if (!ChatHistory::ThinkOverrideFromToken(ConversationRememberedThinking(), want))
+            want = ChatHistory::ThinkOverride::Auto;
+        if (want != m_chatHistory->GetThinkOverride())
+            m_chatHistory->SetThinkOverride(want);
     }
 
     bool ConversationRequiresReasoning()
@@ -2739,24 +2779,29 @@ private:
                 target.reasoningDialect == ReasoningDialect::OpenAIStyle);
     }
 
-    // Fills a menu with the six thinking modes as radio items, the
-    // current mode checked, and binds a handler that applies the pick.
+    // Fills a menu with the thinking modes as radio items, the current
+    // mode checked, and binds a handler that applies the pick.
     // Used both by the chip's own popup and as the "Thinking" submenu of
     // the model picker (the submenu handler runs before the parent
     // menu's, and does not Skip, so the model picker never sees it).
     void BuildThinkingMenu(wxMenu& menu)
     {
-        static const char* labels[] = { "Auto (model default)", "Off", "On",
-                                        "Low", "Medium", "High" };
-        std::vector<int> ids(6, wxID_NONE);
+        static const char* labels[kThinkingModeCount] = {
+            "Auto (server default)", "Off", "On", "Low", "Medium", "High", "Xhigh" };
+        std::vector<int> ids(kThinkingModeCount, wxID_NONE);
         const ChatHistory::ThinkOverride current = m_chatHistory
             ? m_chatHistory->GetThinkOverride()
             : ChatHistory::ThinkOverride::Auto;
         const bool requiresReasoning = ConversationRequiresReasoning();
-        for (int selection = 0; selection < 6; ++selection) {
-            auto* item = menu.AppendRadioItem(wxID_ANY,
-                wxString::FromUTF8(selection == 1 && requiresReasoning
-                    ? "Off (unavailable for this model)" : labels[selection]));
+        // Auto sends no level: a remote server or provider applies its
+        // own default, a local model its chat template's.
+        const wxString autoLabel = (m_modelSwitcher && m_modelSwitcher->SessionUsesLocalServer())
+            ? wxString("Auto (model default)") : wxString::FromUTF8(labels[0]);
+        for (int selection = 0; selection < kThinkingModeCount; ++selection) {
+            const wxString label = selection == 0 ? autoLabel
+                : wxString::FromUTF8(selection == 1 && requiresReasoning
+                    ? "Off (unavailable for this model)" : labels[selection]);
+            auto* item = menu.AppendRadioItem(wxID_ANY, label);
             ids[selection] = item->GetId();
             ChatHistory::ThinkOverride mode;
             if (ThinkingModeAtSelection(selection, mode))
@@ -2765,7 +2810,7 @@ private:
         }
         menu.Bind(wxEVT_MENU, [this, ids](wxCommandEvent& event) {
             if (!m_chatHistory || m_isClosing || IsBusy()) return;
-            for (int selection = 0; selection < 6; ++selection) {
+            for (int selection = 0; selection < kThinkingModeCount; ++selection) {
                 ChatHistory::ThinkOverride mode;
                 if (event.GetId() == ids[selection] &&
                     ThinkingModeAtSelection(selection, mode)) {
@@ -2779,9 +2824,7 @@ private:
     void RefreshThinkingSelector()
     {
         if (!_thinkingChip || !m_chatHistory) return;
-        wxString mode = wxString::FromUTF8(
-            ThinkingModeName(m_chatHistory->GetThinkOverride()));
-        mode = mode.Left(1).Upper() + mode.Mid(1);
+        const wxString mode = ThinkingDisplayLabel();
         // "\xC2\xB7" == U+00B7 middle dot, the pill's segment separator.
         const wxString label = wxString::FromUTF8("\xC2\xB7 ") + mode;
         if (_thinkingChip->GetLabel() != label) {
@@ -2807,12 +2850,18 @@ private:
             return;
         }
         m_chatHistory->SetThinkOverride(mode);
+        // Sticky per model: new chats on this model start at this level,
+        // across restarts.  Auto clears it.
+        if (m_modelSwitcher)
+            m_modelSwitcher->RememberConversationThinking(
+                mode == ChatHistory::ThinkOverride::Auto ? std::string()
+                                                         : std::string(ThinkingModeName(mode)));
         RefreshThinkingSelector();
         m_chatDisplay->DisplaySystemMessage(
             std::string("Thinking set to ") + ThinkingModeName(mode) +
-            " for this conversation. Applies to the next message." +
+            " for this conversation; new chats on this model start there too." +
             (mode == ChatHistory::ThinkOverride::Auto
-                ? " Using the model's default." : ""));
+                ? " Auto sends no level: the server or model decides." : ""));
         // Reuse normal persistence; an empty chat remains unsaved until it
         // has content, and then carries its selected mode with its snapshot.
         if (m_convController) m_convController->AutoSaveConversation();
@@ -7133,26 +7182,24 @@ private:
                     std::string("Thinking mode: ") +
                     ThinkingModeName(m_chatHistory->GetThinkOverride()) +
                     ". Use /think on | off | auto, or an effort level: "
-                    "/think low | medium | high. "
-                    "auto = backend default (nothing added to the "
-                    "request); off requests no reasoning; "
-                    "on/low/medium/high request thinking. Support "
-                    "depends on the model and provider. Local models "
-                    "treat any level as on.");
+                    "/think low | medium | high | xhigh. "
+                    "auto = nothing added to the request (the server "
+                    "or model default); off requests no reasoning; "
+                    "on/low/medium/high/xhigh request thinking. The "
+                    "level you pick is also remembered for this model, "
+                    "so new chats on it start there. Support depends on "
+                    "the model and provider. Local models get the level "
+                    "when their chat template lists effort levels "
+                    "(Qwen4: low, high, xhigh; medium is sent as high), "
+                    "otherwise any level means on.");
                 return true;
             }
 
             ChatHistory::ThinkOverride mode;
-            if      (token == "on")     mode = ChatHistory::ThinkOverride::On;
-            else if (token == "off")    mode = ChatHistory::ThinkOverride::Off;
-            else if (token == "auto")   mode = ChatHistory::ThinkOverride::Auto;
-            else if (token == "low")    mode = ChatHistory::ThinkOverride::Low;
-            else if (token == "medium") mode = ChatHistory::ThinkOverride::Medium;
-            else if (token == "high")   mode = ChatHistory::ThinkOverride::High;
-            else {
+            if (!ChatHistory::ThinkOverrideFromToken(token, mode)) {
                 m_chatDisplay->DisplaySystemMessage(
                     "Usage: /think on | off | auto | low | medium | "
-                    "high. Current: " +
+                    "high | xhigh. Current: " +
                     std::string(ThinkingModeName(m_chatHistory->GetThinkOverride())) +
                     ".");
                 return true;
@@ -7289,6 +7336,11 @@ private:
         // (see BuildSessionContextHeader), which is never displayed.
         const bool attachmentsOnly = userInput.empty() && hasAttachments;
 
+        // First message of a new chat: make sure it carries the model's
+        // remembered thinking level even if no UI refresh ran since a
+        // model switch (the chip's update handler normally syncs it).
+        SyncEmptyChatThinking();
+
         auto attachInfo = m_attachments->GetAttachmentInfo();
 
         if (m_attachments->HasImage()) {
@@ -7413,6 +7465,8 @@ private:
         // Same lifetime: lets the request builder attach the Responses
         // reasoning-replay sidecar only for Responses targets.
         m_chatHistory->SetActiveResponsesApi(target.responsesApi);
+        // Same lifetime: OpenRouter session_id (provider stickiness).
+        m_chatHistory->SetActiveOpenRouterHost(target.openRouterHost);
 
         // A conversation can restore Off or carry it across a model switch.
         // Normalize before the first body (including agent/tool requests),

@@ -152,6 +152,104 @@ inline std::string DetectSecretStoreAccess(const std::string& text)
     return {};
 }
 
+// Credential FILES named in the arguments of a built-in file tool (read,
+// grep, copy, open, edit, ...).  Those tools never run code, so the
+// command checks above do not apply to them -- but they auto-run with no
+// approval card, and before this check `read ~/.git-credentials` returned
+// the plaintext token while `Get-Content ~/.git-credentials` was blocked.
+//
+// Matched on path boundaries (the name must start a path component and
+// end one), so a grep pattern or file that merely mentions the name in
+// prose is not caught, and `.git-credentials.example` is not either.
+inline std::string DetectSecretFileReference(const std::string& text)
+{
+    using namespace secret_guard_detail;
+    if (text.empty()) return {};
+    std::string s = LowerCopy(text);
+    for (char& c : s) if (c == '\\') c = '/';
+
+    auto isOpen = [](char c) {
+        return c == '/' || c == ' ' || c == '\t' || c == '\r' || c == '\n' ||
+               c == '"' || c == '\'' || c == '`' || c == '=' || c == ':' ||
+               c == '%' || c == '~' || c == '(' || c == ',';
+    };
+    auto isClose = [](char c) {
+        return c == '/' || c == ' ' || c == '\t' || c == '\r' || c == '\n' ||
+               c == '"' || c == '\'' || c == '`' || c == ';' || c == ',' ||
+               c == ')' || c == '}' || c == ']';
+    };
+    // needle must begin at a path-component start; when it begins with
+    // '/', that slash IS the boundary.
+    auto hasPart = [&](const char* needle) {
+        const std::string n(needle);
+        for (size_t pos = s.find(n); pos != std::string::npos;
+             pos = s.find(n, pos + 1)) {
+            const bool startOk = n[0] == '/' || pos == 0 || isOpen(s[pos - 1]);
+            const size_t end = pos + n.size();
+            const bool endOk = end == s.size() || isClose(s[end]);
+            if (startOk && endOk) return true;
+        }
+        return false;
+    };
+
+    if (hasPart(".git-credentials"))
+        return "uses the git plaintext credential file (`.git-credentials`)";
+    if (hasPart("github cli/hosts.yml") || hasPart("/gh/hosts.yml"))
+        return "uses the GitHub CLI token file (`hosts.yml`)";
+    if (hasPart("llamaboss/secrets.json") || hasPart("llamaboss/chatgpt_accounts.json"))
+        return "uses LlamaBoss's own key store";
+    if (hasPart("/login data"))
+        return "uses a browser's saved-password database (`Login Data`)";
+    if (hasPart("microsoft/credentials") || hasPart("microsoft/vault") ||
+        hasPart("microsoft/protect"))
+        return "uses the Windows credential/DPAPI store files";
+
+    // Plaintext secrets common on a developer machine.  File tools only:
+    // shell commands legitimately name some of these (ssh -i <key>), and
+    // the command scan above keeps its own list.
+    if (hasPart("/.aws/credentials"))
+        return "uses the AWS credentials file (`.aws/credentials`)";
+    if (hasPart(".netrc") || hasPart("_netrc"))
+        return "uses a `.netrc` password file";
+    if (hasPart(".pypirc"))
+        return "uses the PyPI upload credentials file (`.pypirc`)";
+    if (hasPart("/huggingface/token"))
+        return "uses the Hugging Face access token file";
+    if (hasPart("/.docker/config.json"))
+        return "uses Docker's registry credentials (`.docker/config.json`)";
+    // SSH private keys: ~/.ssh/id_<type> (the .pub half is public).
+    for (size_t pos = s.find(".ssh/id_"); pos != std::string::npos;
+         pos = s.find(".ssh/id_", pos + 1)) {
+        if (pos != 0 && !isOpen(s[pos - 1])) continue;
+        size_t end = pos + 8;
+        while (end < s.size() && !isClose(s[end])) ++end;
+        const std::string name = s.substr(pos + 5, end - (pos + 5));
+        if (name.size() >= 4 && name.compare(name.size() - 4, 4, ".pub") == 0)
+            continue;
+        return "uses an SSH private key (`" + name + "`)";
+    }
+    return {};
+}
+
+// Built-in tools whose arguments are file paths and that read, copy or
+// change file contents.  Not ls (names only) or hash (a digest reveals
+// nothing).  Names match tool_names:: in tool_invocation.h.
+inline bool ToolArgsNameSecretFiles(const std::string& toolName)
+{
+    static const char* const kTools[] = {
+        "read", "read_head", "read_range", "grep", "copy", "open", "edit",
+        "write", "overwrite_file", "delete",
+        "zip_inspect", "zip_extract",
+        "csv_inspect", "csv_report", "csv_to_xlsx",
+        "xlsx_inspect", "xlsx_report",
+        "pdf_extract_text", "pdf_inspect_form",
+        "docx_extract_text", "docx_inspect",
+    };
+    for (const char* t : kTools)
+        if (toolName == t) return true;
+    return false;
+}
+
 // Text appended to the rejection so the model takes the right next step
 // instead of trying another route to the same secret.
 inline const char* SecretStoreRejectionAdvice()
@@ -173,4 +271,15 @@ inline bool ToolArgsMayReadSecrets(const std::string& toolName)
            toolName == "python_create_script" ||
            toolName == "python_run_script" ||
            toolName == "write_powershell_script";
+}
+
+// One entry point for both callers (dispatch rejection, approval-card
+// suppression): the command scan for code/shell tools, the credential-
+// file scan for path tools.  Empty when the call is fine.
+inline std::string DetectSecretAccessForTool(const std::string& toolName,
+                                             const std::string& args)
+{
+    if (ToolArgsMayReadSecrets(toolName)) return DetectSecretStoreAccess(args);
+    if (ToolArgsNameSecretFiles(toolName)) return DetectSecretFileReference(args);
+    return {};
 }

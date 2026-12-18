@@ -11,6 +11,7 @@
 #include "tool_call_elision.h"   // old tool-call argument elision
 #include "utf8_scrub.h"          // tool results -> valid UTF-8
 #include "think_blocks.h"        // StripThinkBlocks + its length-only twin (meter)
+#include "gguf_metadata.h"       // local chat template reasoning_effort levels
 
 // Poco headers for JSON
 #include <Poco/Timestamp.h>
@@ -1075,6 +1076,7 @@ void ChatHistory::Clear()
     m_thinkOverride = ThinkOverride::Auto;
     m_reasoningDialect = ReasoningDialect::OpenRouterStyle;  // transient; re-set at next turn start
     m_responsesApi = false;                                  // transient; same lifetime
+    m_openRouterHost = false;                                // transient; same lifetime
     m_projectId.clear();
     m_projectName.clear();
     m_projectRoot.clear();
@@ -1600,12 +1602,20 @@ std::string ChatHistory::BuildChatRequestJson(const std::string& model, bool str
             root->set("cache_control", EphemeralCacheControl());
 
         // OpenRouter sticky routing: with a session_id, OpenRouter keeps this
-        // conversation on the same Claude provider from the first successful
-        // request (without one, stickiness starts only after a cache hit).
-        // A provider switch mid-chat lands on a cold cache and re-writes the
-        // conversation.  Same stable per-conversation key as the OpenAI
-        // prompt_cache_key below; only sent where cache_control is.
-        if (anthropicCache) {
+        // conversation on the same upstream provider from the first
+        // successful request (without one, stickiness starts only after a
+        // cache hit).  A provider switch mid-chat lands on a cold cache and
+        // re-sends the whole conversation uncached.  Sent for every model on
+        // openrouter.ai, not only Claude: a Dec 2026 Gemini chat fell back
+        // to the shared system + tools prefix (18,595 tokens) on the first
+        // request of every user turn -- 39% of that chat's cost -- while
+        // the history was byte-stable.  Also sent wherever cache_control
+        // is (Claude through an OpenRouter-dialect endpoint).  Same stable
+        // per-conversation key as the OpenAI prompt_cache_key below.
+        const bool openRouterSession =
+            anthropicCache ||
+            (m_openRouterHost && !m_responsesApi && !LooksLikeLocalGgufModel(model));
+        if (openRouterSession) {
             if (m_createdAt.empty()) m_createdAt = CurrentTimestamp();
             char sessionKey[24];
             std::snprintf(sessionKey, sizeof(sessionKey), "lb-%016llx",
@@ -1678,18 +1688,35 @@ std::string ChatHistory::BuildChatRequestJson(const std::string& model, bool str
         // its error in chat, and /think auto restores the untouched
         // request.  Skipped on image-output turns so provider
         // routing for image models is unaffected.
-        if (m_thinkOverride != ThinkOverride::Auto && !imageOutput) {
-            const bool wantThink = (m_thinkOverride != ThinkOverride::Off);
+        //
+        // Xhigh goes out as "xhigh" in both remote effort shapes and as
+        // enabled on template lanes.  Local models whose GGUF chat
+        // template declares its own reasoning_effort values (Qwen4:
+        // xhigh, high, low, off) also get chat_template_kwargs
+        // .reasoning_effort, mapped to the nearest level that template
+        // accepts -- an unlisted value makes such a template raise.
+        const ThinkOverride think = m_thinkOverride;
+        if (think != ThinkOverride::Auto && !imageOutput) {
+            const bool wantThink = (think != ThinkOverride::Off);
             const char* effort = nullptr;   // set only for the levels
-            switch (m_thinkOverride) {
+            switch (think) {
                 case ThinkOverride::Low:    effort = "low";    break;
                 case ThinkOverride::Medium: effort = "medium"; break;
                 case ThinkOverride::High:   effort = "high";   break;
+                case ThinkOverride::Xhigh:  effort = "xhigh";  break;
                 default: break;
             }
             if (LooksLikeLocalGgufModel(model)) {
                 Poco::JSON::Object::Ptr kwargs = new Poco::JSON::Object;
                 kwargs->set("enable_thinking", wantThink);
+                // Effort level for templates that declare their own
+                // reasoning_effort vocabulary (read once per GGUF and
+                // cached).  Templates without one get the boolean only.
+                if (wantThink && effort) {
+                    const std::string level = lb_reasoning::PickTemplateEffort(
+                        GgufTemplateEffortLevels(model), effort);
+                    if (!level.empty()) kwargs->set("reasoning_effort", level);
+                }
                 root->set("chat_template_kwargs", kwargs);
             } else if (m_reasoningDialect ==
                        ReasoningDialect::TemplateKwargs) {
@@ -2743,6 +2770,8 @@ bool ChatHistory::WriteSaveSnapshot(const SaveSnapshot& snapshot,
             root->set("think", std::string("medium"));
         else if (snapshot.thinkOverride == ThinkOverride::High)
             root->set("think", std::string("high"));
+        else if (snapshot.thinkOverride == ThinkOverride::Xhigh)
+            root->set("think", std::string("xhigh"));
 
         if (!snapshot.projectId.empty() && !snapshot.projectRoot.empty()) {
             root->set("project_id", snapshot.projectId);
@@ -3001,6 +3030,7 @@ bool ChatHistory::LoadFromFile(const std::string& filePath, std::vector<std::str
             else if (t == "low")    newThinkOverride = ThinkOverride::Low;
             else if (t == "medium") newThinkOverride = ThinkOverride::Medium;
             else if (t == "high")   newThinkOverride = ThinkOverride::High;
+            else if (t == "xhigh")  newThinkOverride = ThinkOverride::Xhigh;
             // anything else (including future values) loads as Auto
         }
 

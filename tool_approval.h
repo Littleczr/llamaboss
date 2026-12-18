@@ -672,8 +672,7 @@ inline bool RequiresApproval(const ToolInvocation& inv,
     // Calls that read stored credentials never get a card: dispatch
     // rejects them outright (tool_dispatcher.cpp), so a card would only
     // invite the user to approve something that cannot run.
-    if (ToolArgsMayReadSecrets(inv.name) &&
-        !DetectSecretStoreAccess(inv.args).empty())
+    if (!DetectSecretAccessForTool(inv.name, inv.args).empty())
         return false;
 
     // ── Conditional PowerShell gate ─────────────────────────────

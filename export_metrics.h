@@ -8,7 +8,9 @@
 //                        from the 2026-10-11 build also cache writes, cost,
 //                        finish_reason, think/reply bytes and tool-call count;
 //                        from the 2026-10-25 build also stopped_by
-//                        ("repetition" when LlamaBoss cut a looping reply).
+//                        ("repetition" when LlamaBoss cut a looping reply);
+//                        from the 2026-12-07 build also reasoning_sent (the
+//                        thinking control the final request body carried).
 //   ctx_calibration.tsv  one row per reply with an exact usage report: wire
 //                        request bytes, prompt tokens, bytes/token, elided
 //                        count and what the request was made of -- system
@@ -85,6 +87,8 @@ struct Request {
     double cost = -1;
     std::string finish, prefix;
     std::string stoppedBy;   // turn_stats stopped_by: "repetition" or empty
+    std::string reasoningSent;   // turn_stats reasoning_sent: "reasoning.effort=xhigh", "default", ...
+    std::string provider;        // turn_stats provider: OpenRouter's upstream ("Google", ...); blank elsewhere
     int cacheCtl = -1;   // -1 not logged, 0 off, 1 Anthropic cache_control sent
 
     bool HasBreakdown() const { return sysBytes >= 0; }
@@ -168,6 +172,8 @@ inline std::vector<Request> MergeLogs(const std::vector<Row>& turns,
         q.replyBytes   = L(t, "reply_bytes");
         q.toolCalls    = L(t, "tool_calls");
         q.stoppedBy    = S(t, "stopped_by");
+        q.reasoningSent = S(t, "reasoning_sent");
+        q.provider      = S(t, "provider");
         if (q.prompt > 0) {
             for (size_t k = j; k < calib.size() && k < j + kLookAhead; ++k) {
                 if (!used[k] && L(calib[k], "prompt_tokens") == q.prompt) {
@@ -273,6 +279,8 @@ inline std::string BuildMetricsMarkdown(const std::string& turnStatsTsv,
     long long noUsageReplies = 0, repetitionStops = 0;
     double sumCost = 0;
     std::map<std::string, int> finishCount;
+    std::map<std::string, int> sentCount;   // reasoning_sent values (newer logs)
+    std::map<std::string, int> providerCount;   // provider values (OpenRouter rows, newer logs)
     std::map<std::string, std::vector<std::string>> prefixByModel;   // distinct, in order
     const std::string firstDay = reqs.front().time.substr(0, 10);
     for (const Request& q : reqs) {
@@ -296,6 +304,8 @@ inline std::string BuildMetricsMarkdown(const std::string& turnStatsTsv,
         const std::string fin = q.FinishLabel();
         if (!fin.empty()) { anyFinish = true; ++finishCount[fin]; }
         if (q.StoppedForRepetition()) ++repetitionStops;
+        if (!q.reasoningSent.empty()) ++sentCount[q.reasoningSent];
+        if (!q.provider.empty()) ++providerCount[q.provider];
         if (q.prompt < 0 && q.totalMs >= 0) ++noUsageReplies;   // reply row, no usage
         if (q.toolCalls >= 0 || q.thinkBytes >= 0 || q.replyBytes >= 0) anyShape = true;
         if (!q.prefix.empty()) {
@@ -362,6 +372,26 @@ inline std::string BuildMetricsMarkdown(const std::string& turnStatsTsv,
             f += Cell(why) + " " + std::to_string(n);
         }
         md += "| Finish reasons | " + f + " |\n";
+    }
+    if (!sentCount.empty()) {
+        // What LlamaBoss put on the wire for thinking, per request:
+        // "default" = no level sent (the server or provider decided).
+        std::string f;
+        for (const auto& [sent, n] : sentCount) {
+            if (!f.empty()) f += ", ";
+            f += Cell(sent) + " " + std::to_string(n);
+        }
+        md += "| Thinking sent | " + f + " |\n";
+    }
+    if (!providerCount.empty()) {
+        // OpenRouter's upstream provider per request.  More than one
+        // provider in a chat means some requests landed on a cold cache.
+        std::string f;
+        for (const auto& [prov, n] : providerCount) {
+            if (!f.empty()) f += ", ";
+            f += Cell(prov) + " " + std::to_string(n);
+        }
+        md += "| Providers | " + f + " |\n";
     }
     if (repetitionStops > 0)
         md += "| Stopped by LlamaBoss | " + Thousands(repetitionStops) +
@@ -432,6 +462,10 @@ inline std::string BuildMetricsMarkdown(const std::string& turnStatsTsv,
     if (anyCacheWrite) md += " Cache write |";
     md += " Out | Reasoning | Sent KB | B/tok | Elided | First token s | Total s |";
     if (anyFinish) md += " Finish |";
+    const bool anySent = !sentCount.empty();
+    if (anySent)   md += " Thinking sent |";
+    const bool anyProvider = !providerCount.empty();
+    if (anyProvider) md += " Provider |";
     if (anyShape)  md += " Calls | Think KB | Reply KB |";
     if (anyCost)   md += " Cost $ |";
     if (anyPrefix) md += " Prefix |";
@@ -442,6 +476,8 @@ inline std::string BuildMetricsMarkdown(const std::string& turnStatsTsv,
     if (anyCacheWrite) md += "---:|";
     md += "---:|---:|---:|---:|---:|---:|---:|";
     if (anyFinish) md += "---|";
+    if (anySent)   md += "---|";
+    if (anyProvider) md += "---|";
     if (anyShape)  md += "---:|---:|---:|";
     if (anyCost)   md += "---:|";
     if (anyPrefix) md += "---|";
@@ -465,6 +501,8 @@ inline std::string BuildMetricsMarkdown(const std::string& turnStatsTsv,
               " | " + el + " | " + Fixed(q.firstTokenMs / 1000.0, "%.1f") +
               " | " + Fixed(q.totalMs / 1000.0, "%.1f") + " |";
         if (anyFinish) md += " " + Cell(q.FinishLabel()) + " |";
+        if (anySent)   md += " " + Cell(q.reasoningSent.empty() ? std::string("-") : q.reasoningSent) + " |";
+        if (anyProvider) md += " " + Cell(q.provider.empty() ? std::string("-") : q.provider) + " |";
         if (anyShape)
             md += " " + Thousands(q.toolCalls) + " | " + Kb(q.thinkBytes) + " | " + Kb(q.replyBytes) + " |";
         if (anyCost)   md += " " + Fixed(q.cost, "%.5f") + " |";

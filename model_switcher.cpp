@@ -241,6 +241,71 @@ int ModelSwitcher::ConversationContextTokens() const
     return ContextTokensForLane(remote, m_appState.GetCtxSize());
 }
 
+namespace {
+// AppState key for a model without an endpoints.json record: a local
+// GGUF path lowercased with backslashes (Windows paths compare that way),
+// or the remote selection key unchanged.
+std::string ThinkingMemoryKey(const std::string& selectionKey)
+{
+    if (IsRemoteModelKey(selectionKey)) return selectionKey;
+    std::string k = selectionKey;
+    for (char& c : k) {
+        if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+        else if (c == '/') c = '\\';
+    }
+    return k;
+}
+} // namespace
+
+std::string ModelSwitcher::ConversationRememberedThinking() const
+{
+    if (m_conversationNeedsExplicitSelection) return std::string();
+    const std::string& key = m_conversationSelectionKey.empty()
+        ? m_service.GetActiveSelectionKey()
+        : m_conversationSelectionKey;
+    if (key.empty()) return std::string();
+    std::string endpointId, wireModel;
+    if (ParseRemoteModelKey(key, endpointId, wireModel)) {
+        if (EndpointStore* endpoints = m_appState.GetEndpointStore()) {
+            if (const auto* ep = endpoints->FindEndpoint(endpointId)) {
+                for (const auto& model : ep->models)
+                    if (model.id == wireModel)
+                        return EndpointStore::NormalizeThinkingToken(model.defaultThinking);
+            }
+        }
+    }
+    return EndpointStore::NormalizeThinkingToken(
+        m_appState.GetModelThinking(ThinkingMemoryKey(key)));
+}
+
+void ModelSwitcher::RememberConversationThinking(const std::string& token)
+{
+    if (m_conversationNeedsExplicitSelection) return;
+    const std::string& key = m_conversationSelectionKey.empty()
+        ? m_service.GetActiveSelectionKey()
+        : m_conversationSelectionKey;
+    if (key.empty()) return;
+    const std::string value = EndpointStore::NormalizeThinkingToken(token);
+    std::string endpointId, wireModel;
+    if (ParseRemoteModelKey(key, endpointId, wireModel)) {
+        if (EndpointStore* endpoints = m_appState.GetEndpointStore()) {
+            if (const auto* found = endpoints->FindEndpoint(endpointId)) {
+                EndpointStore::Endpoint ep = *found;
+                for (auto& model : ep.models) {
+                    if (model.id != wireModel) continue;
+                    if (EndpointStore::NormalizeThinkingToken(model.defaultThinking) != value) {
+                        model.defaultThinking = value;
+                        endpoints->UpsertEndpoint(ep);
+                        endpoints->Save();
+                    }
+                    return;
+                }
+            }
+        }
+    }
+    m_appState.SetModelThinking(ThinkingMemoryKey(key), value);
+}
+
 std::string ModelSwitcher::ExplicitSelectionMessage() const
 {
     return "This conversation was saved with \"" + m_conversationModelForSave +

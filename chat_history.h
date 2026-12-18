@@ -347,7 +347,51 @@ public:
     //
     // Which remote dialect applies comes from the resolved
     // InferenceTarget via SetActiveReasoningDialect below.
-    enum class ThinkOverride { Auto, On, Off, Low, Medium, High };
+    //
+    // Xhigh is the level above High ("xhigh" on the wire), accepted by
+    // servers such as Basalt and by newer OpenAI reasoning models.  It
+    // is appended last so nothing that switches on the older values
+    // changes meaning.  Template lanes treat it as enabled; local models
+    // whose chat template declares its own reasoning_effort values also
+    // receive the level (see the local lane in BuildChatRequestJson).
+    //
+    // Auto always sends nothing.  The level a NEW chat starts with comes
+    // from the model's remembered level (the frame applies it while a
+    // chat is empty), never from a send-time fallback.
+    enum class ThinkOverride { Auto, On, Off, Low, Medium, High, Xhigh };
+
+    // "auto" / "on" / "off" / "low" / "medium" / "high" / "xhigh".  The
+    // same tokens are used by /think, the saved conversation's "think"
+    // field and the endpoint model's "default_thinking" field.
+    static const char* ThinkOverrideToken(ThinkOverride mode)
+    {
+        switch (mode) {
+            case ThinkOverride::On:     return "on";
+            case ThinkOverride::Off:    return "off";
+            case ThinkOverride::Low:    return "low";
+            case ThinkOverride::Medium: return "medium";
+            case ThinkOverride::High:   return "high";
+            case ThinkOverride::Xhigh:  return "xhigh";
+            default:                    return "auto";
+        }
+    }
+
+    // Inverse of ThinkOverrideToken.  ASCII case-insensitive; returns
+    // false (mode untouched) for anything it does not know.
+    static bool ThinkOverrideFromToken(std::string token, ThinkOverride& mode)
+    {
+        for (char& c : token)
+            if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+        if      (token == "auto")   mode = ThinkOverride::Auto;
+        else if (token == "on")     mode = ThinkOverride::On;
+        else if (token == "off")    mode = ThinkOverride::Off;
+        else if (token == "low")    mode = ThinkOverride::Low;
+        else if (token == "medium") mode = ThinkOverride::Medium;
+        else if (token == "high")   mode = ThinkOverride::High;
+        else if (token == "xhigh")  mode = ThinkOverride::Xhigh;
+        else return false;
+        return true;
+    }
 
     struct SaveSnapshot {
         std::string filePath;
@@ -552,6 +596,14 @@ public:
     // of the Responses output sidecar so a Chat Completions provider
     // never receives a message key it does not know.
     void SetActiveResponsesApi(bool on) { m_responsesApi = on; }
+
+    // Whether the conversation's CURRENT send target is openrouter.ai
+    // (InferenceTarget::openRouterHost).  Same transient lifetime as the
+    // two flags above.  Gates OpenRouter's session_id body field, which
+    // keeps every turn of a chat on one upstream provider so its prompt
+    // cache survives a new user message (without it, Gemini chats fell
+    // back to the shared system + tools prefix on every turn).
+    void SetActiveOpenRouterHost(bool on) { m_openRouterHost = on; }
 
     // One-request control note, appended to the END of the wire as a user
     // message by the next BuildChatRequestJson.  Never stored in history,
@@ -808,6 +860,9 @@ private:
 
     // Current send target is a Responses endpoint (see SetActiveResponsesApi).
     bool m_responsesApi = false;
+
+    // Current send target is openrouter.ai (see SetActiveOpenRouterHost).
+    bool m_openRouterHost = false;
     std::string m_oneShotTrailingNote;   // see SetOneShotTrailingNote
 
     // Optional project association.

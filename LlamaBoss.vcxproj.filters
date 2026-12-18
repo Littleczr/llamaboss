@@ -555,6 +555,9 @@
     <ClInclude Include="export_metrics.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="ansi_strip.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="copy_line_fold.h">
       <Filter>Header Files</Filter>
     </ClInclude>

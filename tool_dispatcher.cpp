@@ -199,12 +199,14 @@ DispatchOutcome DispatchInvocation(const ToolInvocation& inv,
         return MakeInvalidOutcome(inv, "Unknown tool: " + inv.name);
     }
 
-    // Hard block on reading stored credentials from any tool that runs
-    // code or writes a script.  Checked here so every caller (agent loop,
-    // slash commands, background worker) gets it, and before dispatch so
-    // a remembered chat-wide approval cannot let it through.
-    if (ToolArgsMayReadSecrets(inv.name)) {
-        const std::string secret = DetectSecretStoreAccess(inv.args);
+    // Hard block on reading stored credentials: code/shell tools are
+    // scanned for credential-store commands, file tools (read, grep, copy,
+    // open, edit, ...) for credential files in their paths.  Checked here
+    // so every caller (agent loop, slash commands, background worker) gets
+    // it, and before dispatch so a remembered chat-wide approval or a
+    // folder grant cannot let it through.
+    {
+        const std::string secret = DetectSecretAccessForTool(inv.name, inv.args);
         if (!secret.empty()) {
             DispatchOutcome blocked = MakeInvalidOutcome(
                 inv, "Blocked: this call " + secret + ". " +

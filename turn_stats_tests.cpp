@@ -61,7 +61,8 @@ int main(){
  TurnStats s; s.firstTokenMs=1100; s.totalMs=42200; s.thinkBytes=17900; s.replyBytes=0; s.toolCalls=0;
  s.stoppedForRepetition=true;
  std::string srow=s.TsvRow("t","m");
- T(srow.size()>11 && srow.compare(srow.size()-11,11,"\trepetition")==0);
+ // stopped_by is followed by reasoning_sent (2026-12-07) and provider (2026-12-17), both blank here
+ T(srow.size()>13 && srow.compare(srow.size()-13,13,"\trepetition\t\t")==0);
  auto sr=TurnStats::ParseTsv(std::string(TurnStats::TsvHeader())+"\n"+srow+"\n",10);
  T(sr.size()==1 && sr[0].stoppedForRepetition && sr[0].promptTokens==-1 && sr[0].finishReason.empty());
  // normal reply: stopped_by blank, reads back false; old headers without the column read false
@@ -70,5 +71,22 @@ int main(){
  // header and row stay the same width
  auto cols=[](const std::string& l){ size_t n=1; for(char ch:l) if(ch=='\t') ++n; return n; };
  T(cols(TurnStats::TsvHeader())==cols(srow) && cols(srow)==cols(d.TsvRow("t","m")));
+ // reasoning_sent: second to last (provider follows), read back by name, absent in older logs
+ TurnStats rs; rs.totalMs=1000; rs.promptTokens=10; rs.reasoningSent="reasoning.effort=xhigh";
+ const std::string rsrow=rs.TsvRow("t","basalt-qwen4");
+ T(rsrow.size()>24 && rsrow.compare(rsrow.size()-24,24,"\treasoning.effort=xhigh\t")==0);
+ auto rsr=TurnStats::ParseTsv(std::string(TurnStats::TsvHeader())+"\n"+rsrow+"\n",10);
+ T(rsr.size()==1 && rsr[0].reasoningSent=="reasoning.effort=xhigh");
+ T(rs.OneLineSummary().find("sent reasoning.effort=xhigh")!=std::string::npos);
+ T(o[0].reasoningSent.empty() && dr[0].reasoningSent.empty());
+ T(cols(TurnStats::TsvHeader())==cols(rsrow));
+ // provider: written last, tabs scrubbed, read back by name, absent in older logs
+ TurnStats pv; pv.totalMs=1000; pv.promptTokens=10; pv.provider="Google\tAI Studio";
+ const std::string pvrow=pv.TsvRow("t","google/gemini-4-neon");
+ T(pvrow.size()>17 && pvrow.compare(pvrow.size()-17,17,"\tGoogle AI Studio")==0);
+ auto pvr=TurnStats::ParseTsv(std::string(TurnStats::TsvHeader())+"\n"+pvrow+"\n",10);
+ T(pvr.size()==1 && pvr[0].provider=="Google AI Studio");
+ T(o[0].provider.empty() && rsr[0].provider.empty());
+ T(cols(TurnStats::TsvHeader())==cols(pvrow));
  printf(fails?"%d failures\n":"all passed\n",fails); return fails;
 }

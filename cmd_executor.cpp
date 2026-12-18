@@ -23,6 +23,7 @@
 #include "path_safety.h"
 #include "lb_string_utils.h"
 #include "utf8_scrub.h"       // detect non-UTF-8 child output
+#include "ansi_strip.h"       // drop colour codes (PS 7 parse errors bypass PlainText)
 #include "lb_ascii.h"
 #include "copy_line_fold.h"   // fold MSBuild/vcpkg copy-progress runs
 #include "progress_output_fold.h" // collapse \r progress bars, PS 5.1 NativeCommandError wrappers
@@ -1537,6 +1538,13 @@ private:
         RepairNonUtf8StreamLocal(result.stdoutText);
         RepairNonUtf8StreamLocal(result.stderrText);
 
+        // Terminal escape codes (colours, cursor moves).  The payload sets
+        // PowerShell 7 to PlainText, but a script that fails to PARSE never
+        // runs that line, and its error view arrives as "\x1b[31;1mParserError".
+        // Native programs run from the script can colour their output too.
+        lb_ansi::StripInPlace(result.stdoutText);
+        lb_ansi::StripInPlace(result.stderrText);
+
         // Strip PowerShell CLIXML serialization noise from both streams.
         // Must happen BEFORE the cancel/timeout breadcrumb below — we
         // don't want to scrub those.
@@ -1688,6 +1696,8 @@ private:
             stdoutWasBlank && noWorkspaceEffect) {
             std::string hint =
                 ps_command_hints::GetChildItemIncludeHint(result.command);
+            if (hint.empty())
+                hint = ps_command_hints::ExplorerSelectHint(result.command);
             if (!hint.empty()) {
                 if (!result.stdoutText.empty() && result.stdoutText.back() != '\n')
                     result.stdoutText += "\r\n";

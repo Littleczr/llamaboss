@@ -206,11 +206,76 @@ std::string NormalizeChatPath(std::string value)
     return value;
 }
 
+// True when the base URL ends in a "/v1" version segment, the form many
+// servers print ("http://127.0.0.1:8092/v1").  LlamaBoss appends
+// "/v1/chat/completions" and "/v1/models" itself, so keeping it would
+// request ".../v1/v1/...".
+bool EndsWithVersionSegment(const std::string& base)
+{
+    if (base.size() < 4) return false;
+    const std::string tail = base.substr(base.size() - 3);
+    return tail[0] == '/' && (tail[1] == 'v' || tail[1] == 'V') && tail[2] == '1';
+}
+
+// Base URL with any trailing "/v1" removed: the server root that
+// "/v1/models", "/v1/key" and "/props" are appended to.
+std::string ServerRootUrl(std::string baseUrl)
+{
+    baseUrl = NormalizeBaseUrl(std::move(baseUrl));
+    if (EndsWithVersionSegment(baseUrl)) baseUrl.erase(baseUrl.size() - 3);
+    return NormalizeBaseUrl(std::move(baseUrl));
+}
+
+// Splits a typed base URL + chat path into the stored form without
+// changing the URL that gets called -- except for the one case that can
+// only be a mistake, "/v1" on both sides.  A trailing "/v1" moves from
+// the base to the path:
+//   ".../v1"  + "/v1/chat/completions" -> "..." + "/v1/chat/completions"
+//   ".../v1"  + "/chat/completions"    -> "..." + "/v1/chat/completions"
+void CanonicalizeEndpointUrl(std::string& baseUrl, std::string& chatPath)
+{
+    baseUrl  = NormalizeBaseUrl(std::move(baseUrl));
+    chatPath = NormalizeChatPath(std::move(chatPath));
+    if (!EndsWithVersionSegment(baseUrl)) return;
+    baseUrl = ServerRootUrl(std::move(baseUrl));
+    const bool pathVersioned = chatPath.size() >= 4 &&
+        chatPath[0] == '/' && (chatPath[1] == 'v' || chatPath[1] == 'V') &&
+        chatPath[2] == '1' && chatPath[3] == '/';
+    if (!pathVersioned) chatPath = "/v1" + chatPath;
+}
+
 std::string JoinEndpointUrl(const std::string& baseUrl,
                             const std::string& chatPath)
 {
     if (baseUrl.empty()) return {};
-    return NormalizeBaseUrl(baseUrl) + NormalizeChatPath(chatPath);
+    std::string base = baseUrl, path = chatPath;
+    CanonicalizeEndpointUrl(base, path);
+    return base + path;
+}
+
+// Remembered thinking level ("THINKING" in the selected-model options):
+// the level new chats on this model start with.  Index 0 = Auto (no level
+// sent); the rest map 1:1 to EndpointStore::Model::defaultThinking.
+// Picking a level on the thinking chip updates the same value.
+const char* const kModelThinkingLabels[] = {
+    "Auto", "Off", "Low", "Medium", "High", "Xhigh" };
+const char* const kModelThinkingTokens[] = {
+    "", "off", "low", "medium", "high", "xhigh" };
+constexpr int kModelThinkingCount =
+    (int)(sizeof(kModelThinkingTokens) / sizeof(kModelThinkingTokens[0]));
+
+int ModelThinkingIndex(const std::string& token)
+{
+    const std::string t = EndpointStore::NormalizeThinkingToken(token);
+    for (int i = 1; i < kModelThinkingCount; ++i)
+        if (t == kModelThinkingTokens[i]) return i;
+    return 0;   // none, unknown, or "on" (not offered here)
+}
+
+std::string ModelThinkingToken(int index)
+{
+    if (index <= 0 || index >= kModelThinkingCount) return std::string();
+    return kModelThinkingTokens[index];
 }
 
 EndpointStore::Endpoint MakeProviderPreset(int selection)
@@ -530,10 +595,13 @@ void MergePickerModels(std::vector<EndpointStore::Model>& records,
             [&](const auto& item) { return item.id == model.id; });
         if (existing == records.end()) records.push_back(model);
         else {
-            // The raw text format has no context field: keep the record's.
+            // The raw text format has no context or thinking field: keep
+            // the record's.
             const int keepCtx = existing->contextLimit;
+            const std::string keepThinking = existing->defaultThinking;
             *existing = model;
             if (existing->contextLimit <= 0) existing->contextLimit = keepCtx;
+            if (existing->defaultThinking.empty()) existing->defaultThinking = keepThinking;
         }
     }
 }
@@ -862,9 +930,12 @@ wxDEFINE_EVENT(wxEVT_EP_LOCAL_SCAN_DONE, wxThreadEvent);
 // the local lane in the model picker.
 // 8080-8090: servers that run several configs side by side (Strata Daily /
 // Deep / IQ3_S Deep on 8082-8085) step up from 8080.
+// 8091-8099: Basalt modes and similar side-by-side configs keep going past
+// 8090 (8091 IQ3_S, 8092 Qwen4 on one PC), so the scan covers the decade.
 constexpr int kLocalScanPorts[] = { 8080, 8081, 8082, 8083, 8084, 8085, 8086, 8087, 8088,
-                                    8089, 8090, 1234, 1919, 8000, 11434 };
-const char* const kLocalScanPortsText = "8080-8090, 1234, 1919, 8000 and 11434";
+                                    8089, 8090, 8091, 8092, 8093, 8094, 8095, 8096, 8097,
+                                    8098, 8099, 1234, 1919, 8000, 11434 };
+const char* const kLocalScanPortsText = "8080-8099, 1234, 1919, 8000 and 11434";
 
 std::string LocalServerName(int port, const std::string& ownedBy)
 {
@@ -1312,6 +1383,7 @@ public:
         m_ctxField->Bind(wxEVT_TEXT, [this](wxCommandEvent&) { SaveModelOptions(); });
         m_allowTools->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent&) { SaveModelOptions(); });
         m_imageOutput->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent&) { SaveModelOptions(); });
+        m_thinkDefault->Bind(wxEVT_CHOICE, [this](wxCommandEvent&) { SaveModelOptions(); });
         m_testEffort->Bind(wxEVT_CHOICE, [this](wxCommandEvent&) { InvalidateTest(); });
 
         m_nameField->Bind(wxEVT_TEXT, [this](wxCommandEvent&) { SyncIdFromName(); });
@@ -1793,10 +1865,11 @@ private:
         // Options for the highlighted model.
         m_selectedModelLabel = SectionLabel(right, "SELECTED MODEL");
         R->Add(m_selectedModelLabel, 0, wxEXPAND | wxBOTTOM, FromDIP(6));
-        auto* opts = new wxFlexGridSizer(2, FromDIP(6), FromDIP(16));
+        auto* opts = new wxFlexGridSizer(3, FromDIP(6), FromDIP(16));
         opts->AddGrowableCol(0, 1);
         opts->Add(SectionLabel(right, "DISPLAY NAME"), 0);
         opts->Add(SectionLabel(right, "CONTEXT LIMIT"), 0);
+        opts->Add(SectionLabel(right, "THINKING"), 0);
         m_modelNameField = new wxTextCtrl(right, wxID_ANY);
         m_modelNameField->SetHint("Name in the model picker");
         opts->Add(m_modelNameField, 1, wxEXPAND);
@@ -1805,6 +1878,14 @@ private:
         m_ctxField->SetToolTip("Tokens LlamaBoss budgets for this model: 131072 or 128K. "
                                "Leave empty for the 256K remote default.");
         opts->Add(m_ctxField, 0);
+        wxArrayString thinkLevels;
+        for (const char* label : kModelThinkingLabels) thinkLevels.Add(label);
+        m_thinkDefault = new wxChoice(right, wxID_ANY, wxDefaultPosition, wxDefaultSize, thinkLevels);
+        m_thinkDefault->SetSelection(0);
+        m_thinkDefault->SetToolTip("Thinking level new chats on this model start with. "
+                                   "Picking a level on the thinking chip updates this. "
+                                   "Auto sends no level and lets the server or provider decide.");
+        opts->Add(m_thinkDefault, 0);
         R->Add(opts, 0, wxEXPAND);
         m_ctxHint = Muted(right, wxEmptyString);
         R->Add(m_ctxHint, 0, wxEXPAND | wxTOP, FromDIP(4));
@@ -1822,7 +1903,7 @@ private:
         m_testBtn = MakeFlatButton(right, wxID_ANY, "Test model", theme);
         testRow->Add(m_testBtn, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(8));
         testRow->Add(new wxStaticText(right, wxID_ANY, "at"), 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(6));
-        wxArrayString efforts; efforts.Add("Auto"); efforts.Add("Off"); efforts.Add("Low"); efforts.Add("Medium"); efforts.Add("High");
+        wxArrayString efforts; efforts.Add("Auto"); efforts.Add("Off"); efforts.Add("Low"); efforts.Add("Medium"); efforts.Add("High"); efforts.Add("Xhigh");
         m_testEffort = new wxChoice(right, wxID_ANY, wxDefaultPosition, wxDefaultSize, efforts);
         m_testEffort->SetSelection(0);
         m_testEffort->SetToolTip("Reasoning level used for the test");
@@ -2714,7 +2795,8 @@ private:
             return;
         }
 
-        const std::string base = NormalizeBaseUrl(TrimUtf8(m_baseUrlField->GetValue()));
+        // Server root: a pasted ".../v1" must not become ".../v1/v1/models".
+        const std::string base = ServerRootUrl(TrimUtf8(m_baseUrlField->GetValue()));
         if (base.rfind("http://", 0) != 0 && base.rfind("https://", 0) != 0) {
             SetFetchStatus(kCross + "The address must start with http:// or https://.");
             if (m_baseUrlField->IsShown()) m_baseUrlField->SetFocus();
@@ -2892,7 +2974,7 @@ private:
         }
         const bool testTools = !selected->noTools && m_nativeRadio->GetValue();
         const std::string skipReason = selected->noTools ? "Agent tools is off" : "XML fallback is selected";
-        static const char* efforts[] = {"auto", "none", "low", "medium", "high"};
+        static const char* efforts[] = {"auto", "none", "low", "medium", "high", "xhigh"};
         const std::string effort = efforts[std::max(0, m_testEffort->GetSelection())];
         std::string dialect = GetEndpoint().reasoningDialect;
         if (dialect.empty()) dialect = DetectPreset(base) == kPresetOpenAI ? "openai" : "openrouter";
@@ -3246,8 +3328,11 @@ public:
         ep.id          = TrimUtf8(m_idField->GetValue());
         ep.displayName = TrimUtf8(m_nameField->GetValue());
         if (ep.displayName.empty()) ep.displayName = ep.id;
-        ep.baseUrl     = NormalizeBaseUrl(TrimUtf8(m_baseUrlField->GetValue()));
-        ep.chatPath    = NormalizeChatPath(TrimUtf8(m_chatPathField->GetValue()));
+        ep.baseUrl     = TrimUtf8(m_baseUrlField->GetValue());
+        ep.chatPath    = TrimUtf8(m_chatPathField->GetValue());
+        // Same URL as typed, minus a doubled "/v1" (".../v1" base with a
+        // "/v1/..." path) -- see CanonicalizeEndpointUrl.
+        CanonicalizeEndpointUrl(ep.baseUrl, ep.chatPath);
         if (UsingNoAuth())
             ep.authScheme = EndpointStore::AuthScheme::None;
         else
@@ -3525,6 +3610,7 @@ private:
         m_loadingOptions = true;
         SetFieldAvailable(m_modelNameField, checked);
         SetFieldAvailable(m_ctxField, checked);
+        m_thinkDefault->Enable(checked);
         m_allowTools->Enable(checked);
         m_imageOutput->Enable(checked && !IsChatGpt());
         m_testBtn->Enable(checked && !m_testInFlight);
@@ -3532,6 +3618,7 @@ private:
             : wxString("SELECTED MODEL"));
         m_modelNameField->ChangeValue(wxEmptyString);
         m_ctxField->ChangeValue(wxEmptyString);
+        m_thinkDefault->SetSelection(0);   // SetSelection sends no event
         m_allowTools->SetValue(true);
         m_imageOutput->SetValue(false);
         std::string ctxHint;
@@ -3540,6 +3627,7 @@ private:
                 if (model.id != selectedId || !model.showInPicker) continue;
                 m_modelNameField->ChangeValue(wxString::FromUTF8(model.displayName));
                 m_ctxField->ChangeValue(wxString::FromUTF8(FormatContextTokens(model.contextLimit)));
+                m_thinkDefault->SetSelection(ModelThinkingIndex(model.defaultThinking));
                 m_allowTools->SetValue(!model.noTools);
                 m_imageOutput->SetValue(model.imageOutput);
                 m_allowTools->Enable(checked && !model.imageOutput);
@@ -3585,6 +3673,7 @@ private:
             if (model.displayName.empty()) model.displayName = PrettyNameFromId(model.id);
             model.noTools = !m_allowTools->GetValue();
             model.imageOutput = m_imageOutput->GetValue();
+            model.defaultThinking = ModelThinkingToken(m_thinkDefault->GetSelection());
             if (ctxOk) model.contextLimit = ctx;
             m_allowTools->Enable(!model.imageOutput);
         }
@@ -3703,6 +3792,7 @@ private:
     wxStaticText*   m_compatibilityHint = nullptr;
     wxButton*       m_testBtn = nullptr;
     wxChoice*       m_testEffort = nullptr;
+    wxChoice*       m_thinkDefault = nullptr;   // selected model's default thinking level
     wxStaticText*   m_testResult = nullptr;   // chat half of the test result
     wxStaticText*   m_testTools  = nullptr;   // tool half, coloured on its own
     wxStaticText*   m_testHelp = nullptr;

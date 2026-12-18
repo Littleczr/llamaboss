@@ -11,6 +11,9 @@
 #include "tool_mutation_guard.h"
 
 #include <cctype>
+#include <cstddef>
+#include <string>
+#include <vector>
 
 #include "lb_windows.h"
 
@@ -467,6 +470,43 @@ std::string MakeDiff(const std::string& fileLf,
     auto newVec   = split(newLines);
     auto aboveVec = split(aboveCtx);
     auto belowVec = split(belowCtx);
+
+    // Lines the edit left untouched are context, not changes.  Models
+    // repeat surrounding lines in OLD to make it unique, so a one-line
+    // fix used to render as "-4 +4" with three identical pairs (and an
+    // "edited, 4-, 4+" chip).  Move the common leading lines to the end
+    // of the context above and the common trailing lines to the start
+    // of the context below, then keep the kDiffContextLines nearest the
+    // change on each side.  A no-op edit (every line equal) keeps the
+    // full blocks so the card still shows what was matched.
+    {
+        size_t pre = 0;
+        while (pre < oldVec.size() && pre < newVec.size() &&
+               oldVec[pre] == newVec[pre])
+            ++pre;
+        size_t suf = 0;
+        while (suf < oldVec.size() - pre && suf < newVec.size() - pre &&
+               oldVec[oldVec.size() - 1 - suf] == newVec[newVec.size() - 1 - suf])
+            ++suf;
+        const bool changed = (pre + suf < oldVec.size()) ||
+                             (pre + suf < newVec.size());
+        if (changed && (pre > 0 || suf > 0)) {
+            aboveVec.insert(aboveVec.end(), oldVec.begin(),
+                            oldVec.begin() + static_cast<std::ptrdiff_t>(pre));
+            belowVec.insert(belowVec.begin(),
+                            oldVec.end() - static_cast<std::ptrdiff_t>(suf),
+                            oldVec.end());
+            oldVec.erase(oldVec.end() - static_cast<std::ptrdiff_t>(suf), oldVec.end());
+            oldVec.erase(oldVec.begin(), oldVec.begin() + static_cast<std::ptrdiff_t>(pre));
+            newVec.erase(newVec.end() - static_cast<std::ptrdiff_t>(suf), newVec.end());
+            newVec.erase(newVec.begin(), newVec.begin() + static_cast<std::ptrdiff_t>(pre));
+            if (aboveVec.size() > kDiffContextLines)
+                aboveVec.erase(aboveVec.begin(),
+                               aboveVec.end() - static_cast<std::ptrdiff_t>(kDiffContextLines));
+            if (belowVec.size() > kDiffContextLines)
+                belowVec.resize(kDiffContextLines);
+        }
+    }
 
     if (oldLineCountOut) *oldLineCountOut = oldVec.size();
     if (newLineCountOut) *newLineCountOut = newVec.size();

@@ -196,6 +196,49 @@ int main()
                       "(1 of 4 requests reported a cost) |"), "cost per request ignores uncosted rows");
     }
 
+    {
+        // 2026-12-07 schema: reasoning_sent.  An older row (no column) in
+        // the same file prints "-"; newer rows show what was on the wire.
+        const std::string turns =
+            "time\tmodel\tprompt_tokens\tfinish_reason\n"
+            "2026-12-07 10:00:00\tbasalt-qwen4\t100\tstop\n"
+            "time\tmodel\tprompt_tokens\tfinish_reason\treasoning_sent\n"
+            "2026-12-07 10:01:00\tbasalt-qwen4\t200\ttool_calls\treasoning.effort=xhigh\n"
+            "2026-12-07 10:02:00\tbasalt-qwen4\t300\tstop\treasoning.effort=xhigh\n"
+            "2026-12-07 10:03:00\tgpt-6.1-terra\t400\tstop\tdefault\n";
+        const std::string md = BuildMetricsMarkdown(turns, "");
+        check(Has(md, "| Thinking sent | default 1, reasoning.effort=xhigh 2 |"),
+              "reasoning_sent: summary tallies what was sent");
+        check(Has(md, " Thinking sent |") && Has(md, "| reasoning.effort=xhigh |") && Has(md, "| - |"),
+              "reasoning_sent: per-request column, older row shows -");
+
+        const std::string old = BuildMetricsMarkdown(
+            "time\tmodel\tprompt_tokens\n2026-12-07 10:00:00\tm\t100\n", "");
+        check(!Has(old, "Thinking sent"), "reasoning_sent: absent from older logs");
+    }
+
+    {
+        // 2026-12-17 schema: provider (OpenRouter upstream).  An older row
+        // in the same file prints "-"; a provider switch shows in the tally.
+        const std::string turns =
+            "time\tmodel\tprompt_tokens\tcached_tokens\n"
+            "2026-12-17 19:00:00\tgoogle/gemini-4-neon\t18750\t0\n"
+            "time\tmodel\tprompt_tokens\tcached_tokens\treasoning_sent\tprovider\n"
+            "2026-12-17 19:01:00\tgoogle/gemini-4-neon\t20840\t18751\tdefault\tGoogle AI Studio\n"
+            "2026-12-17 19:05:00\tgoogle/gemini-4-neon\t27373\t16693\tdefault\tGoogle\n"
+            "2026-12-17 19:06:00\tgoogle/gemini-4-neon\t28090\t25324\tdefault\tGoogle\n";
+        const std::string md = BuildMetricsMarkdown(turns, "");
+        check(Has(md, "| Providers | Google 2, Google AI Studio 1 |"),
+              "provider: summary tallies upstream providers");
+        check(Has(md, " Provider |") && Has(md, "| Google AI Studio |") && Has(md, "| - |"),
+              "provider: per-request column, older row shows -");
+
+        const std::string old = BuildMetricsMarkdown(
+            "time\tmodel\tprompt_tokens\n2026-12-17 10:00:00\tm\t100\n", "");
+        check(!Has(old, "Providers") && !Has(old, " Provider |"),
+              "provider: absent from older logs");
+    }
+
     std::printf("\n%d/%d passed\n", passes, passes + fails);
     return fails ? 1 : 0;
 }

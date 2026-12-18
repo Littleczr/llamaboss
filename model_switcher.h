@@ -131,6 +131,20 @@ public:
     // llama-server LAUNCH length only.
     int ConversationContextTokens() const;
 
+    // Remembered thinking level of this conversation's model -- the
+    // level new chats on it start with ("low" .. "xhigh", "off", "on";
+    // "" = Auto).  Remote models with a record in endpoints.json keep it
+    // there (the provider dialog's THINKING); local GGUF models and
+    // typed-in remote ids keep it in AppState.  Cheap like
+    // ConversationContextTokens (no SecretsStore, no logging, cached
+    // config reads), so the thinking chip can ask on every UI refresh.
+    std::string ConversationRememberedThinking() const;
+
+    // Store |token| ("" = Auto) as this conversation's model's
+    // remembered level, in the same place the getter reads.  Saves
+    // endpoints.json when the model has a record there.
+    void RememberConversationThinking(const std::string& token);
+
     // Where does THIS frame's next request go?  Remote conversations
     // resolve their endpoint from EndpointStore on every send WITHOUT
     // touching the app-global target — pinning an in-flight agent

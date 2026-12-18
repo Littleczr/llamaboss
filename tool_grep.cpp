@@ -3,6 +3,7 @@
 #include "tool_grep.h"
 #include "path_safety.h"
 #include "tool_path.h"
+#include "secret_access_guard.h"   // DetectSecretFileReference
 
 #include <deque>
 
@@ -183,6 +184,7 @@ struct SearchState {
     size_t skippedTooLarge   = 0;
     size_t skippedUnreadable = 0;   // open failed: permissions, transient IO
     size_t prunedDirs        = 0;   // ShouldSkipDir: dot-dirs, node_modules, bin, obj, ...
+    size_t skippedCredential = 0;   // credential files (secret_access_guard.h), never read
 };
 
 bool CheckCancellationOrTimeout(SearchState& s)
@@ -551,6 +553,14 @@ bool WalkAndSearch(const std::string& absDir,
     for (const auto& [name, _] : fileEntries) {
         std::string childAbs = absDir + kPathSep + name;
         std::string childRel = relPrefix.empty() ? name : (relPrefix + kPathSep + name);
+        // A folder search must not read a credential file the call never
+        // named (grep https:// over the home folder would otherwise return
+        // the token line of .git-credentials).  Named targets are rejected
+        // before dispatch; this covers files reached by the walk.
+        if (!DetectSecretFileReference(childAbs).empty()) {
+            ++s.skippedCredential;
+            continue;
+        }
         if (!SearchFile(childAbs, childRel, s)) return false;
     }
     for (const auto& name : dirEntries) {
@@ -617,6 +627,7 @@ public:
             /*skippedTooLarge*/   0,
             /*skippedUnreadable*/ 0,
             /*prunedDirs*/        0,
+            /*skippedCredential*/ 0,
         };
 
         const bool isFile = IsFile(m_resolvedPath);
@@ -788,6 +799,12 @@ public:
                  << (skippedFiles == 1 ? " file was" : " files were")
                  << " skipped and NOT searched: " << skipReasons
                  << ". A match count says nothing about skipped content.]\n";
+        }
+        if (s.skippedCredential > 0) {
+            body << "\n[" << s.skippedCredential
+                 << (s.skippedCredential == 1 ? " credential file was" : " credential files were")
+                 << " not searched: LlamaBoss never lets tools read stored "
+                    "credentials. Do not try another way to read it.]\n";
         }
         if (skipError.empty() && s.prunedDirs > 0 && s.matches.empty()) {
             body << "\n[" << s.prunedDirs

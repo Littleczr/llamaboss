@@ -3,6 +3,7 @@
 
 #include <wx/wx.h>
 #include <wx/font.h>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -166,6 +167,19 @@ public:
     std::vector<std::string> GetCollapsedProjectIds() const;
     void SetCollapsedProjectIds(const std::vector<std::string>& ids);
 
+    // ── Remembered thinking level per model ──────────────────────
+    // The level new chats on a model start with ("low" .. "xhigh",
+    // "off", "on"; "" = Auto), for models with no record in
+    // endpoints.json: local GGUF models (key = normalized file path) and
+    // remote ids typed into the picker (key = selection key).  Remote
+    // models with a record keep theirs in endpoints.json instead (the
+    // provider dialog's THINKING), see ModelSwitcher.
+    // Persisted in the config file under [ModelThinking]; cached in
+    // memory after the first read so the thinking chip can ask on every
+    // UI refresh.  UI thread only.
+    std::string GetModelThinking(const std::string& modelKey) const;
+    void        SetModelThinking(const std::string& modelKey, const std::string& token);
+
     // ── First-run tracking ───────────────────────────────────────
     // IsFirstRun() returns true when the user has not yet completed
     // onboarding (downloaded their first model and seen it load).
@@ -240,6 +254,9 @@ private:
 
     // Lazily constructed on first GetEndpointStore() call (see above).
     std::unique_ptr<EndpointStore> m_endpointStore;
+
+    // GetModelThinking cache: config entry name -> token ("" = Auto).
+    mutable std::map<std::string, std::string> m_modelThinkingCache;
 
     // Configuration file handling
     void LoadSettings();
