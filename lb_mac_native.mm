@@ -19,6 +19,7 @@
 
 #include "app.h"
 #include "app_state.h"
+#include "lb_web_look.h"
 #include "theme.h"
 
 namespace {
@@ -171,8 +172,25 @@ void SyncFlatTitleColour(wxButton* btn)
     if (want) SetTitleColour(b, want);
 }
 
+// The web look draws some text buttons (New Chat) as a rounded panel with a
+// flat button on it.  A native bezel there would be a button inside a button,
+// so the panel is the bezel and only the title is drawn.
+bool StyleOnRoundPanel(wxButton* btn, const ThemeData& theme)
+{
+    if (!theme.webLook || btn->GetLabel().length() < 3 ||
+        !dynamic_cast<LbWebLook::RoundPanel*>(btn->GetParent())) return false;
+    NSButton* b = (NSButton*)btn->GetHandle();
+    if (![b isKindOfClass:[NSButton class]]) return false;
+    if ([b isBordered]) [b setBordered:NO];
+    [(NSButtonCell*)[b cell] setBackgroundColor:[NSColor clearColor]];
+    btn->SetForegroundColour(theme.textPrimary);
+    SyncFlatTitleColour(btn);
+    return true;
+}
+
 void StyleButton(wxButton* btn, const ThemeData& theme)
 {
+    if (StyleOnRoundPanel(btn, theme)) return;
     const Role role = TakeRole(btn, theme);
     if (role == Role::Leave) {
         SyncFlatTitleColour(btn);
@@ -204,9 +222,27 @@ void StyleButton(wxButton* btn, const ThemeData& theme)
     FitWidth(btn, b);
 }
 
+// In the web look the message field sits on a card painted through Core
+// Graphics in the same theme colour.  wx gives the NSTextView that colour in
+// another colour space, which draws lighter and shows as a band inside the
+// card, so hand it the exact CGColor the card is painted with.  The classic
+// layout keeps its look.
+void MatchFieldToCard(wxTextCtrl* field)
+{
+    if (!field->IsMultiLine() || !field->UseBackgroundColour()) return;
+    NSView* v = (NSView*)field->GetHandle();
+    if ([v isKindOfClass:[NSScrollView class]]) v = [(NSScrollView*)v documentView];
+    if (![v isKindOfClass:[NSTextView class]]) return;
+    NSColor* want = [NSColor colorWithCGColor:field->GetBackgroundColour().GetCGColor()];
+    if (want && ![want isEqual:[(NSTextView*)v backgroundColor]])
+        [(NSTextView*)v setBackgroundColor:want];
+}
+
 void StyleTree(wxWindow* w, const ThemeData& theme)
 {
     if (auto* btn = dynamic_cast<wxButton*>(w)) StyleButton(btn, theme);
+    else if (theme.webLook)
+        if (auto* field = dynamic_cast<wxTextCtrl*>(w)) MatchFieldToCard(field);
     for (wxWindow* child : w->GetChildren()) StyleTree(child, theme);
 }
 

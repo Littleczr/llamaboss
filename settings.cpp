@@ -551,7 +551,7 @@ void SettingsDialog::CreateControls()
     m_llamaCheckBox = new wxCheckBox(
         body, wxID_ANY, "Show the typing llama");
     { wxFont lf = m_llamaCheckBox->GetFont();
-      lf.SetPointSize(11);
+      lf.SetPointSize(LbUiPt(11));
       m_llamaCheckBox->SetFont(lf); }
     bodySizer->Add(m_llamaCheckBox, 0, wxBOTTOM, 14);
 

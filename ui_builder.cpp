@@ -259,11 +259,11 @@ void ApplyTopBarLook(const TopBarWidgets& w, const ThemeData& theme)
 
     // Classic: the platform UI face, as built.  Web: the app's own mono.
     wxFont title = web
-        ? wxFont(13, wxFONTFAMILY_TELETYPE, wxFONTSTYLE_NORMAL,
-                 wxFONTWEIGHT_BOLD, false, "Cascadia Mono")
+        ? wxFont(LbUiPt(13), wxFONTFAMILY_TELETYPE, wxFONTSTYLE_NORMAL,
+                 wxFONTWEIGHT_BOLD, false, LbFace("Cascadia Mono"))
         : wxSystemSettings::GetFont(wxSYS_DEFAULT_GUI_FONT);
     if (!web) {
-        title.SetPointSize(15);
+        title.SetPointSize(LbUiPt(15));
         title.SetWeight(wxFONTWEIGHT_BOLD);
     }
     w.titleLabel->SetFont(title);
