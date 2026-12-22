@@ -6,6 +6,8 @@
 #include "theme.h"
 #include "lb_icons.h"
 #include "lb_scroll_rail.h"
+#include "lb_web_look.h"
+#include "lb_bongo_llama.h"
 
 #include <wx/wrapsizer.h>
 #include <algorithm>
@@ -55,7 +57,7 @@ TopBarWidgets BuildTopBar(wxWindow* parent, wxBoxSizer* mainSizer,
     // closing bracket are grouped into one centered clickable model
     // affordance. The brackets match the [ ... ] command language used
     // throughout the chrome.
-    w.modelPill = new wxPanel(w.toolbarPanel, wxID_ANY);
+    w.modelPill = new LbWebLook::RoundPanel(w.toolbarPanel);
     w.modelPill->SetBackgroundColour(theme.bgToolbar);
     w.modelPill->SetCursor(wxCURSOR_HAND);
     auto* pillSizer = new wxBoxSizer(wxHORIZONTAL);
@@ -152,7 +154,10 @@ TopBarWidgets BuildTopBar(wxWindow* parent, wxBoxSizer* mainSizer,
     w.modelPillRightBracket->SetFont(pillMonoFont);
     pillSizer->Add(w.modelPillRightBracket, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, 6);
 
-    w.modelPill->SetSizer(pillSizer);
+    // Outer sizer only carries the web look's padding (0 in the classic bar).
+    auto* pillOuter = new wxBoxSizer(wxVERTICAL);
+    w.modelPillInner = pillOuter->Add(pillSizer, 1, wxEXPAND | wxALL, 0);
+    w.modelPill->SetSizer(pillOuter);
     centerSizer->Add(w.modelPill, 0, wxALIGN_CENTER_VERTICAL);
 
     // ── Context meter (right side) ──
@@ -232,7 +237,45 @@ TopBarWidgets BuildTopBar(wxWindow* parent, wxBoxSizer* mainSizer,
     w.topSeparator->SetBackgroundColour(theme.borderSubtle);
     mainSizer->Add(w.topSeparator, 0, wxEXPAND);
 
+    ApplyTopBarLook(w, theme);
     return w;
+}
+
+void ApplyTopBarLook(const TopBarWidgets& w, const ThemeData& theme)
+{
+    const bool web = theme.webLook;
+    const int unit = w.modelPill->FromDIP(1);
+
+    w.modelPill->SetBackgroundColour(web ? theme.bgInputField : theme.bgToolbar);
+    w.modelPill->SetRounded(web ? 21 : 0, theme.borderSubtle);
+    w.modelPillInner->SetFlag(wxEXPAND | wxALL);
+    w.modelPillInner->SetBorder(web ? 11 * unit : 0);
+
+    // The closing bracket doubles as the dropdown arrow: same click target,
+    // same hover colour.
+    w.modelPillLeftBracket->Show(!web);
+    w.modelPillRightBracket->SetLabel(web ? wxString::FromUTF8("\xE2\x96\xBE")
+                                          : wxString("]"));
+
+    // Classic: the platform UI face, as built.  Web: the app's own mono.
+    wxFont title = web
+        ? wxFont(13, wxFONTFAMILY_TELETYPE, wxFONTSTYLE_NORMAL,
+                 wxFONTWEIGHT_BOLD, false, "Cascadia Mono")
+        : wxSystemSettings::GetFont(wxSYS_DEFAULT_GUI_FONT);
+    if (!web) {
+        title.SetPointSize(15);
+        title.SetWeight(wxFONTWEIGHT_BOLD);
+    }
+    w.titleLabel->SetFont(title);
+    w.titleLabel->InvalidateBestSize();
+
+    // Room above and below the rounded button.
+    if (wxSizerItem* item = w.toolbarPanel->GetSizer()->GetItem(size_t(1))) {
+        item->SetFlag(wxALIGN_CENTER_VERTICAL | wxTOP | wxBOTTOM);
+        item->SetBorder(web ? 8 * unit : 0);
+    }
+    w.modelPill->Layout();
+    w.toolbarPanel->Layout();
 }
 
 InputAreaWidgets BuildInputArea(wxWindow* parent, wxBoxSizer* parentSizer,
@@ -277,7 +320,7 @@ InputAreaWidgets BuildInputArea(wxWindow* parent, wxBoxSizer* parentSizer,
     // Input card: the visible "box".  Attachment thumbnails go in a tray
     // at its top; the text field fills the rest.  Without attachments the
     // tray is hidden and the card looks exactly like the old bare field.
-    w.inputCard = new wxPanel(w.inputContainer, wxID_ANY);
+    w.inputCard = new LbWebLook::RoundPanel(w.inputContainer);
     w.inputCard->SetBackgroundColour(theme.bgInputField);
     auto* cardSizer = new wxBoxSizer(wxVERTICAL);
 
@@ -341,10 +384,163 @@ InputAreaWidgets BuildInputArea(wxWindow* parent, wxBoxSizer* parentSizer,
     w.inputSizer->Add(actionCol, 0, wxALIGN_BOTTOM | wxLEFT | wxRIGHT, 6);
 
     outerSizer->Add(w.inputSizer, 0, wxEXPAND | wxALL, 4);
+    w.outerSizer = outerSizer;
+    w.cardSizer  = cardSizer;
+    w.actionCol  = actionCol;
     w.inputContainer->SetSizer(outerSizer);
     parentSizer->Add(w.inputContainer, 0, wxEXPAND);
 
     return w;
+}
+
+static void SyncActionButtons(Composer& c)
+{
+    const bool web = c.controlRow != nullptr;
+    c.ia.sendButton->Show(!web && !c.showStop);
+    c.ia.stopButton->Show(!web && c.showStop);
+    c.ia.sendButton->SetLabel(c.sendQueued ? "Queued" : "Send");
+    c.ia.sendButton->Enable(!c.sendQueued);
+    if (!c.action) return;
+    c.action->Show(web);
+    c.action->SetStop(c.showStop);
+    c.action->Enable(c.showStop || !c.sendQueued);
+    const wxString text = c.showStop ? "Stop"
+        : c.sendQueued ? "Queued: sends when the model is ready" : "Send (Enter)";
+    c.action->SetName(c.showStop ? "Stop" : "Send");
+    if (c.action->GetToolTipText() != text) c.action->SetToolTip(text);
+}
+
+void SetComposerStop(Composer& c, bool stop)
+{
+    c.showStop = stop;
+    SyncActionButtons(c);
+}
+
+void SetSendQueued(Composer& c, bool queued)
+{
+    c.sendQueued = queued;
+    SyncActionButtons(c);
+}
+
+void ApplyComposerLook(Composer& c, const ThemeData& theme)
+{
+    InputAreaWidgets& w = c.ia;
+    if (!w.inputCard || !c.agentButton || !c.strip) return;
+    const bool web = theme.webLook;
+    wxWindow* const movable[] = { w.attachButton, c.agentButton };
+    const auto dip = [&](int v) { return w.inputCard->FromDIP(v); };
+
+    if (!c.action) {
+        c.action = new LbWebLook::ActionButton(w.inputCard);
+        c.action->Hide();
+        c.action->Bind(wxEVT_BUTTON, [stop = w.stopButton, send = w.sendButton,
+                                      action = c.action](wxCommandEvent&) {
+            // Hand the click to the classic button, so there is one handler.
+            wxButton* target = action->IsStop() ? stop : send;
+            wxCommandEvent click(wxEVT_BUTTON, target->GetId());
+            click.SetEventObject(target);
+            target->GetEventHandler()->ProcessEvent(click);
+        });
+    }
+
+    if (web && !c.controlRow) {
+        w.inputSizer->Detach(w.attachButton);
+        w.inputSizer->Detach(c.agentCol);
+        w.actionCol->ShowItems(false);
+        c.stripHomeSizer->Detach(c.strip);
+        for (wxWindow* win : movable) win->Reparent(w.inputCard);
+        c.strip->Reparent(w.inputCard);
+
+        c.controlRow = new wxBoxSizer(wxHORIZONTAL);
+        c.controlRow->Add(w.attachButton, 0, wxALIGN_CENTER_VERTICAL);
+        c.controlRow->Add(c.agentCol, 0, wxALIGN_CENTER_VERTICAL);
+        c.controlRow->Add(c.strip, 1, wxALIGN_CENTER_VERTICAL);
+        c.controlRow->Add(c.action, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, dip(6));
+        w.cardSizer->Add(c.controlRow, 0,
+                         wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, dip(8));
+        w.outerSizer->AddSpacer(dip(16));        // space below the card
+    }
+    else if (!web && c.controlRow) {
+        c.controlRow->Detach(w.attachButton);
+        c.controlRow->Detach(c.agentCol);
+        c.controlRow->Detach(c.strip);
+        c.controlRow->Detach(c.action);
+        w.cardSizer->Detach(c.controlRow);
+        w.outerSizer->Remove(static_cast<int>(w.outerSizer->GetItemCount()) - 1);
+        delete c.controlRow;
+        c.controlRow = nullptr;
+
+        for (wxWindow* win : movable) win->Reparent(w.inputContainer);
+        c.strip->Reparent(c.stripHome);
+        w.inputSizer->Insert(0, w.attachButton, 0, wxALIGN_BOTTOM | wxLEFT, 6);
+        w.inputSizer->Insert(1, c.agentCol, 0, wxALIGN_BOTTOM | wxLEFT, 4);
+        c.stripHomeSizer->Insert(c.stripHomeIndex, c.strip, 0, wxEXPAND);
+    }
+
+    // ── Send / Stop ──
+    w.sendButton->SetBackgroundColour(theme.accentButton);
+    w.sendButton->SetForegroundColour(theme.accentButtonText);
+    w.stopButton->SetBackgroundColour(theme.stopButton);
+    w.stopButton->SetForegroundColour(theme.stopButtonText);
+    c.action->SetPalette(theme.accentButton, theme.accentButtonText,
+                         theme.stopButton, theme.stopButtonText);
+    SyncActionButtons(c);
+
+    // Classic pads this button to line up with the text line; in the
+    // control row everything is simply centred.
+    const int attachH = w.attachButton->GetSize().y;
+    c.agentCol->GetItem(size_t(0))->SetBorder(
+        web ? 0 : std::max(0, (attachH - c.agentButton->GetSize().y) / 2));
+
+    // ── Card ──
+    w.inputContainer->SetBackgroundColour(web ? theme.bgMain : theme.bgInputArea);
+    w.inputCard->SetBackgroundColour(theme.bgInputField);
+    w.inputCard->SetRounded(web ? 14 : 0, theme.borderSubtle);
+    if (wxSizerItem* card = w.inputSizer->GetItem(w.inputCard))
+        card->SetBorder(web ? 0 : 6);   // the web card meets the llama's keyboard
+    if (wxSizerItem* field = w.cardSizer->GetItem(w.inputFieldRow)) {
+        field->SetFlag(web ? (wxEXPAND | wxLEFT | wxRIGHT | wxTOP) : wxEXPAND);
+        field->SetBorder(web ? dip(14) : 0);
+    }
+    if (!web) {
+        if (wxSizerItem* row = w.outerSizer->GetItem(w.inputSizer)) {
+            row->SetFlag(wxEXPAND | wxALL);
+            row->SetBorder(4);
+        }
+        if (wxSizerItem* handle = w.outerSizer->GetItem(w.inputSeparator)) {
+            handle->SetFlag(wxEXPAND);
+            handle->SetBorder(0);
+        }
+    }
+    // Left end of the composer; CentreComposer moves it with the web column.
+    if (c.mascot && !web) c.mascot->SetInset(dip(24));
+    w.inputContainer->Layout();
+    w.inputCard->Layout();
+}
+
+int CentreComposer(Composer& c, int columnPx)
+{
+    if (!c.controlRow) return -1;
+    InputAreaWidgets& w = c.ia;
+    // Measure what the transcript measures: the panel without its left
+    // border (8 px) and scroll rail (8 DIP), so both columns line up.
+    const int rail = w.inputContainer->FromDIP(8);
+    const int side = 8 + LbWebLook::SideMargin(
+        w.inputContainer->GetClientSize().x - 8 - rail, columnPx,
+        w.inputContainer->FromDIP(12));
+    if (c.mascot) c.mascot->SetInset(side + w.inputContainer->FromDIP(24));
+    wxSizerItem* row    = w.outerSizer->GetItem(w.inputSizer);
+    wxSizerItem* handle = w.outerSizer->GetItem(w.inputSeparator);
+    if (row && row->GetBorder() != side) {
+        row->SetFlag(wxEXPAND | wxLEFT | wxRIGHT);
+        row->SetBorder(side);
+        if (handle) {
+            handle->SetFlag(wxEXPAND | wxLEFT | wxRIGHT);
+            handle->SetBorder(side);
+        }
+        w.inputContainer->Layout();
+    }
+    return side;
 }
 
 } // namespace UIBuilder

@@ -35,6 +35,7 @@
 #include "secrets_store.h"
 #include "server_manager.h"
 #include "theme.h"
+#include "theme_custom.h"
 #include "widgets.h"   // TickSlider, ApplyDialogThemeRecursive, ApplyDarkTitleBar
 
 #include <wx/fileconf.h>
@@ -495,7 +496,30 @@ void SettingsDialog::CreateControls()
         }
     }
     m_themeComboBox->SetSelection(initialIdx);
-    themeRow->Add(m_themeComboBox, 1);
+    m_lastThemeSel = initialIdx;
+    {
+        LbCustomTheme::Spec spec;
+        m_haveCustomTheme = LbCustomTheme::Load(spec);
+        if (m_haveCustomTheme) UpdateCustomThemeLabel(spec.name);
+    }
+    m_themeComboBox->Bind(wxEVT_COMBOBOX, [this](wxCommandEvent& e) {
+        const int custom = static_cast<int>(m_themeComboBox->GetCount()) - 1;
+        if (m_themeComboBox->GetSelection() == custom && !m_haveCustomTheme) {
+            // Nothing to show yet: go back and offer the import instead.
+            m_themeComboBox->SetSelection(m_lastThemeSel);
+            wxCommandEvent click;
+            OnImportTheme(click);
+            return;
+        }
+        m_lastThemeSel = m_themeComboBox->GetSelection();
+        e.Skip();
+    });
+    themeRow->Add(m_themeComboBox, 1, wxALIGN_CENTER_VERTICAL);
+    auto* importBtn = MakeAccentButton(body, wxID_ANY, "Import theme", 26);
+    importBtn->SetToolTip("Add your own theme from the clipboard or a file. "
+                          "It goes in the Custom slot, replacing the one there.");
+    importBtn->Bind(wxEVT_BUTTON, &SettingsDialog::OnImportTheme, this);
+    themeRow->Add(importBtn, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, 8);
     bodySizer->Add(themeRow, 0, wxEXPAND | wxBOTTOM, 14);
 
     // Font size row (header + live value)
@@ -523,6 +547,13 @@ void SettingsDialog::CreateControls()
             fontValueLabel->SetLabel(wxString::Format("%dpt", newVal));
         });
     bodySizer->Add(m_fontSlider, 0, wxEXPAND | wxBOTTOM, 14);
+
+    m_llamaCheckBox = new wxCheckBox(
+        body, wxID_ANY, "Show the typing llama");
+    { wxFont lf = m_llamaCheckBox->GetFont();
+      lf.SetPointSize(11);
+      m_llamaCheckBox->SetFont(lf); }
+    bodySizer->Add(m_llamaCheckBox, 0, wxBOTTOM, 14);
 
     body->SetSizer(bodySizer);
     body->FitInside();   // set the scrolled window's virtual size from content
@@ -651,6 +682,10 @@ void SettingsDialog::ApplyTheme()
         m_kvCacheQ8CheckBox->SetForegroundColour(t.textPrimary);
         m_kvCacheQ8CheckBox->SetBackgroundColour(t.bgDialogSurface);
     }
+    if (m_llamaCheckBox) {
+        m_llamaCheckBox->SetForegroundColour(t.textPrimary);
+        m_llamaCheckBox->SetBackgroundColour(t.bgDialogSurface);
+    }
     if (m_mtpCheckBox) {
         m_mtpCheckBox->SetForegroundColour(t.textPrimary);
         m_mtpCheckBox->SetBackgroundColour(t.bgDialogSurface);
@@ -748,8 +783,83 @@ void SettingsDialog::PopulateModelList()
 //  Event handlers
 // ═══════════════════════════════════════════════════════════════════
 
+// ── Custom theme import ──────────────────────────────────────────
+void SettingsDialog::OnImportTheme(wxCommandEvent&)
+{
+    wxMenu menu;
+    const int idPaste = wxWindow::NewControlId();
+    const int idFile  = wxWindow::NewControlId();
+    menu.Append(idPaste, "Paste from clipboard");
+    menu.Append(idFile,  "Open a theme file...");
+    const int choice = GetPopupMenuSelectionFromUser(menu);
+
+    if (choice == idPaste) {
+        wxTextDataObject data;
+        bool got = false;
+        if (wxTheClipboard->Open()) {
+            got = wxTheClipboard->GetData(data);
+            wxTheClipboard->Close();
+        }
+        const wxString text = got ? data.GetText() : wxString();
+        if (text.empty()) {
+            wxMessageBox("The clipboard has no text. Copy a theme first, then try again.",
+                         "Import theme", wxOK | wxICON_INFORMATION, this);
+            return;
+        }
+        ImportThemeText(std::string(text.ToUTF8().data()));
+    }
+    else if (choice == idFile) {
+        wxFileDialog pick(this, "Open a LlamaBoss theme", "", "",
+            "LlamaBoss themes (*.lbtheme;*.json)|*.lbtheme;*.json|All files (*.*)|*.*",
+            wxFD_OPEN | wxFD_FILE_MUST_EXIST);
+        if (pick.ShowModal() != wxID_OK) return;
+        std::string json;
+        if (!LbCustomTheme::ReadFile(pick.GetPath(), json)) {
+            wxMessageBox("That file could not be read as a theme.",
+                         "Import theme", wxOK | wxICON_WARNING, this);
+            return;
+        }
+        ImportThemeText(json);
+    }
+}
+
+void SettingsDialog::ImportThemeText(const std::string& json)
+{
+    LbCustomTheme::Spec spec;
+    std::string error;
+    if (!LbCustomTheme::Parse(json, spec, error)) {
+        wxMessageBox(wxString::FromUTF8(error), "Import theme",
+                     wxOK | wxICON_WARNING, this);
+        return;
+    }
+    m_importedTheme   = json;
+    m_haveCustomTheme = true;
+    UpdateCustomThemeLabel(spec.name);
+    m_lastThemeSel = static_cast<int>(m_themeComboBox->GetCount()) - 1;
+    m_themeComboBox->SetSelection(m_lastThemeSel);
+}
+
+void SettingsDialog::UpdateCustomThemeLabel(const std::string& themeName)
+{
+    // SetString can drop the selection on a read-only combo; put it back.
+    const int selected = m_themeComboBox->GetSelection();
+    const unsigned int last = m_themeComboBox->GetCount() - 1;
+    m_themeComboBox->SetString(last, themeName == "Custom"
+        ? wxString("Custom") : "Custom: " + wxString::FromUTF8(themeName));
+    m_themeComboBox->SetSelection(selected);
+}
+
 void SettingsDialog::OnOK(wxCommandEvent&)
 {
+    // Save an imported theme first; if that fails, stay open and say so.
+    if (!m_importedTheme.empty()) {
+        if (!LbCustomTheme::Save(m_importedTheme)) {
+            wxMessageBox("The imported theme could not be saved, so nothing was changed.",
+                         "Import theme", wxOK | wxICON_ERROR, this);
+            return;
+        }
+    }
+
     int sel = m_modelComboBox->GetSelection();
     if (sel >= 0 && sel < (int)m_modelPaths.size()) {
         m_selectedModel = m_modelPaths[sel];
@@ -779,7 +889,8 @@ void SettingsDialog::OnOK(wxCommandEvent&)
     // Sliders keep m_selectedCtxSize / m_selectedFontSize live via their
     // onChange callbacks — nothing to do here beyond diff'ing.
     m_modelChanged        = (m_selectedModel         != m_originalModel);
-    m_themeChanged        = (m_selectedTheme         != m_originalTheme);
+    m_themeChanged        = (m_selectedTheme         != m_originalTheme) ||
+                            (m_selectedTheme == "custom" && !m_importedTheme.empty());
     m_ctxSizeChanged      = (m_selectedCtxSize       != m_originalCtxSize);
     m_fontSizeChanged     = (m_selectedFontSize      != m_originalFontSize);
     m_agentDefaultChanged = (m_selectedAgentDefault  != m_originalAgentDefault);

@@ -28,6 +28,7 @@ const char* AppState::CONFIG_FONT_SIZE_KEY = "ChatFontSize";
 const char* AppState::CONFIG_AGENT_DEFAULT_ON_KEY = "AgentDefaultOn";
 const char* AppState::CONFIG_CONTEXT_METER_KEY = "ContextMeterOn";
 const char* AppState::CONFIG_CONTEXT_HUD_OPEN_KEY = "ContextHudOpen";
+const char* AppState::CONFIG_TYPING_LLAMA_KEY = "TypingLlama";
 const char* AppState::CONFIG_KV_CACHE_Q8_KEY = "KvCacheQ8";
 const char* AppState::CONFIG_MTP_ENABLED_KEY = "MtpEnabled";
 const char* AppState::CONFIG_AGENT_MAX_TOOL_STEPS_KEY = "AgentMaxToolSteps";
@@ -262,6 +263,13 @@ void AppState::SetContextMeterOn(bool on)
     }
 }
 
+void AppState::SetTypingLlamaOn(bool on)
+{
+    if (m_typingLlamaOn == on) return;
+    m_typingLlamaOn = on;
+    SaveSettings();
+}
+
 void AppState::SetContextHudOpen(bool open)
 {
     if (m_contextHudOpen != open) {
@@ -321,7 +329,8 @@ ServerConfig AppState::MakeServerConfig() const
 void AppState::SetTheme(const std::string& themeName)
 {
     std::string previous = m_themeManager.GetActiveThemeName();
-    if (previous != themeName) {
+    // "custom" always reloads: the imported file may have changed.
+    if (previous != themeName || themeName == "custom") {
         m_themeManager.SetActiveTheme(themeName);
         SaveSettings();
 
@@ -343,6 +352,7 @@ void AppState::SaveSettings()
         cfg.Write(CONFIG_AGENT_DEFAULT_ON_KEY, m_agentDefaultOn);
         cfg.Write(CONFIG_CONTEXT_METER_KEY, m_contextMeterOn);
         cfg.Write(CONFIG_CONTEXT_HUD_OPEN_KEY, m_contextHudOpen);
+        cfg.Write(CONFIG_TYPING_LLAMA_KEY, m_typingLlamaOn);
         cfg.Write(CONFIG_KV_CACHE_Q8_KEY, m_kvCacheQ8);
         cfg.Write(CONFIG_MTP_ENABLED_KEY, m_mtpEnabled);
         cfg.Write(CONFIG_AGENT_MAX_TOOL_STEPS_KEY, (long)m_agentMaxToolSteps);
@@ -773,6 +783,8 @@ void AppState::LoadSettings()
     if (cfg.Read(CONFIG_CONTEXT_METER_KEY, &savedContextMeter)) {
         m_contextMeterOn = savedContextMeter;
     }
+
+    cfg.Read(CONFIG_TYPING_LLAMA_KEY, &m_typingLlamaOn, false);
 
     bool savedContextHudOpen = false;
     if (cfg.Read(CONFIG_CONTEXT_HUD_OPEN_KEY, &savedContextHudOpen)) {

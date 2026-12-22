@@ -97,4 +97,8 @@ private:
     wxColour m_mutedColor;
     wxColour m_actionColor;
     wxColour m_borderColor;
+
+    // Web look: the strip sits inside the composer card, on its surface,
+    // with plain "Project v" labels and no separator line.
+    bool m_webLook = false;
 };

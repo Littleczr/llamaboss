@@ -341,12 +341,40 @@ private:
         std::string errorBody;  // stashed for re-render on expand
         bool        expanded;   // current visibility state
         bool        errorIsFailure = true; // red stderr only when the call failed
+
+        // Web look: the block is drawn as a card.  cardStart is the
+        // header's position and the header row is the click target, so the
+        // affordance and chevron ranges above stay at -1.
+        long        cardId    = 0;
+        long        cardStart = -1;
     };
     std::vector<ToolBlockRegion> m_toolBlocks;
     bool m_toolBlockInteractionEnabled = true;
 
     int  HitTestToolBlockAffordance(long pos) const;  // -1 if no hit
     void HandleToolBlockAffordanceClick(size_t idx);
+
+    // ── Web look (ThemeData::webLook) ────────────────────────────
+    bool     m_webLook = false;
+    wxColour m_nameColor;              // model name above a reply
+    wxColour m_cardSurface;
+    wxColour m_failColor;
+    long     m_pressedCard = 0;        // card header under the last mouse-down
+    std::string m_lastHeaderName;      // omit a repeated name within one turn
+    bool     m_headerWritten = false;  // current reply wrote its own name line
+
+    int  HitTestCardHeader(const wxPoint& client) const;  // tool block index or -1
+    void ToggleWebCard(ToolBlockRegion& r);
+    void WriteWebToolCard(const ToolBlock& block, const std::string& detailBody,
+                          bool hasDetails, bool expanded);
+    void WriteWebFileCard(const std::string& title, const std::string& meta,
+                          const PresentedFile& file,
+                          const std::vector<std::pair<std::string, FileAction>>& actions);
+    void WriteApprovalRow(const ToolBlock& block);
+    long m_approvalCardId    = 0;      // card holding the live approval row
+    long m_approvalCardStart = -1;
+    void WriteCardGap();
+    void WriteReplyGap(bool hasText, const wxColour& color);
 
     // ── Approval button registry ─────────────────────────────────
     // Parallel to m_fileChips / m_toolBlocks.  At most three entries
@@ -405,6 +433,11 @@ private:
                            long pivot, long delta);
 
     // Helper methods for formatting
+    // Starts the answer on its own paragraph after visible thinking text.
+    // Trims the answer's leading blanks; false while nothing visible is left.
+    bool BeginAnswerAfterThought(std::string& answer);
+    bool m_answerBreakPending = false;   // thinking ended, answer not started
+
     void AppendFormattedText(const std::string& text, const wxColour& color,
         bool bold = false, bool italic = false);
     void SetInsertionPointToEnd();

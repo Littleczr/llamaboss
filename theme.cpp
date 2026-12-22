@@ -2,6 +2,7 @@
 // Preset theme definitions for LlamaBoss.
 
 #include "theme.h"
+#include "theme_custom.h"
 
 #ifdef __WXMSW__
 #include <wx/msw/registry.h>
@@ -40,21 +41,24 @@ ThemeData ThemeManager::GetThemeByName(const std::string& name)
         return t;
     }
     if (name == "light")             return GetLightTheme();
-    if (name == "ayu-mirage")        return GetAyuMirageTheme();
-    if (name == "cobalt2")           return GetCobalt2Theme();
+    if (name == "custom")            return GetCustomTheme();
+    // Removed themes: saved settings move to the nearest one still here.
+    if (name == "ayu-mirage")        return GetNordTheme();
+    if (name == "cobalt2")           return GetDarkTheme();
+    if (name == "rose-pine-moon")    return GetTokyoNightTheme();
     if (name == "dracula")           return GetDraculaTheme();
     if (name == "nord")              return GetNordTheme();
     if (name == "nord-light")        return GetNordLightTheme();
-    if (name == "one-dark")          return GetOneDarkTheme();
-    if (name == "retro-hi-fi")       return GetRetroHiFiTheme();
-    if (name == "rose-pine-moon")    return GetRosePineMoonTheme();
     if (name == "rose-pine-dawn")    return GetRosePineDawnTheme();
+    // One Dark was replaced by the LlamaBoss theme; saved settings follow.
+    if (name == "llamaboss" || name == "one-dark") return GetLlamaBossTheme();
+    if (name == "retro-hi-fi")       return GetRetroHiFiTheme();
     if (name == "tokyo-night")       return GetTokyoNightTheme();
     return GetDarkTheme();  // Default fallback for unrecognized names
 }
 
 // Ordered list of every theme the Settings dropdown should offer.
-// Originals (Dark / Light / System) lead so users on the existing
+// Originals (Dark / Light / System) and LlamaBoss lead so users on the existing
 // installs still see what they expect at the top; designer-curated
 // themes follow alphabetically. Add a new entry here AND a
 // Get<Name>Theme() function below to introduce a new theme.
@@ -65,18 +69,33 @@ ThemeManager::GetThemeChoices()
         { "dark",             "Dark"             },
         { "light",            "Light"            },
         { "system",           "System"           },
-        { "ayu-mirage",       "Ayu Mirage"       },
-        { "cobalt2",          "Cobalt2"          },
+        { "llamaboss",        "LlamaBoss Web"    },
         { "dracula",          "Dracula"          },
         { "nord",             "Nord"             },
         { "nord-light",       "Nord Light"       },
-        { "one-dark",         "One Dark"         },
         { "retro-hi-fi",      "Retro Hi-Fi"      },
-        { "rose-pine-moon",   "Rose Pine Moon"   },
         { "rose-pine-dawn",   "Rose Pine Dawn"   },
         { "tokyo-night",      "Tokyo Night"      },
+        { "custom",           "Custom"           },   // always last
     };
     return kChoices;
+}
+
+std::string ThemeManager::DisplayNameFor(const std::string& internalName)
+{
+    if (internalName == "custom") {
+        LbCustomTheme::Spec spec;
+        if (LbCustomTheme::Load(spec)) return spec.name;
+    }
+    for (const auto& c : GetThemeChoices())
+        if (c.internalName == internalName) return c.displayName;
+    return internalName;
+}
+
+ThemeData ThemeManager::GetCustomTheme()
+{
+    LbCustomTheme::Spec spec;
+    return LbCustomTheme::Load(spec) ? LbCustomTheme::Derive(spec) : GetDarkTheme();
 }
 
 std::string ThemeManager::DetectSystemTheme()
@@ -319,249 +338,64 @@ ThemeData ThemeManager::GetNordTheme()
     return t;
 }
 
-
 // ═══════════════════════════════════════════════════════════════════
-//  Nord Light — bright Snow Storm variant using the Nord palette
+//  LlamaBoss — the app's own look
 // ═══════════════════════════════════════════════════════════════════
 //
-//  Nord's Snow Storm colors make good light surfaces, while Frost and
-//  Aurora still provide the same blue/green/orange identity as the dark
-//  Nord theme.  A few chat colors are slightly darkened versions of the
-//  published accents so message text stays readable on bright surfaces.
-ThemeData ThemeManager::GetNordLightTheme()
+//  Deep navy surfaces with the mint and amber of the original Dark theme.
+//  Replies are near-white; mint marks names, actions and success, amber
+//  marks code.  This is the one theme with webLook on.  In that layout the
+//  toolbar sits on the chat surface, and the input card, tool cards and
+//  model button share one raised colour (bgInputField).
+ThemeData ThemeManager::GetLlamaBossTheme()
 {
     ThemeData t;
-    t.name = "nord-light";
-
-    // Backgrounds — Snow Storm
-    t.bgMain            = wxColour(236, 239, 244);   // #ECEFF4 nord6
-    t.bgSidebar         = wxColour(229, 233, 240);   // #E5E9F0 nord5
-    t.bgToolbar         = wxColour(216, 222, 233);   // #D8DEE9 nord4
-    t.bgDialogSurface   = wxColour(229, 233, 240);   // #E5E9F0 nord5
-    t.bgInputField      = wxColour(255, 255, 255);   // White input well for contrast
-    t.bgInputArea       = wxColour(216, 222, 233);   // #D8DEE9 nord4
-    t.modalScrim        = wxColour(0, 0, 0);
-
-    // Text — Polar Night
-    t.textPrimary       = wxColour(46, 52, 64);      // #2E3440 nord0
-    t.textMuted         = wxColour(76, 86, 106);     // #4C566A nord3
-
-    // Accent / action — Frost / Aurora
-    t.accentButton      = wxColour(94, 129, 172);    // #5E81AC nord10, stronger on light surfaces
-    t.accentButtonText  = wxColour(255, 255, 255);   // White
-    t.stopButton        = wxColour(191, 97, 106);    // #BF616A nord11
-    t.stopButtonText    = wxColour(255, 255, 255);   // White
-
-    // Borders
-    t.borderSubtle      = wxColour(180, 188, 202);   // Softened Snow Storm edge
-
-    // Component backgrounds
-    t.modelPillBg       = wxColour(216, 229, 238);   // Pale Frost-tinted pill
-    t.sidebarHover      = wxColour(216, 222, 233);   // #D8DEE9 nord4
-    t.sidebarSelected   = wxColour(196, 213, 229);   // Light Frost selection tint
-
-    // Attachment
-    t.attachIndicator   = wxColour(94, 129, 172);    // #5E81AC nord10
-    t.attachChipBg      = wxColour(216, 229, 238);   // Pale Frost-tinted chip
-
-    // Chat message colors — contrast-tuned Frost / Aurora
-    t.chatUser          = wxColour(69, 104, 150);    // Darkened Frost blue
-    t.chatAssistant     = wxColour(46, 52, 64);      // #2E3440 nord0 plain assistant text
-    t.chatAssistantB    = wxColour(160, 89, 58);     // Darkened Aurora orange
-    t.chatSystem        = wxColour(94, 104, 124);    // Muted Polar Night
-    t.chatThought       = wxColour(112, 122, 142);   // Softer muted text
-
-    // Markdown
-    t.mdCode            = wxColour(143, 103, 0);     // Darkened Aurora yellow
-    t.mdHeading         = wxColour(46, 52, 64);      // #2E3440 nord0
-    t.mdCodeLabel       = wxColour(94, 104, 124);    // Muted Polar Night
-    t.mdHorizontalRule  = wxColour(180, 188, 202);   // Softened Snow Storm edge
-
-    return t;
-}
-
-// ═══════════════════════════════════════════════════════════════════
-//  Ayu Mirage — soft, warm dark variant of ayu
-// ═══════════════════════════════════════════════════════════════════
-//
-//  https://github.com/ayu-theme/ayu-colors
-//
-//  Ayu's official palette exposes separate ui/editor/common groups.
-//  This maps editor.bg/ui.bg into the app surfaces, editor.fg into
-//  body text, common.accent into primary actions, and syntax colors
-//  into secondary chat/markdown accents.
-ThemeData ThemeManager::GetAyuMirageTheme()
-{
-    ThemeData t;
-    t.name = "ayu-mirage";
+    t.name = "llamaboss";
+    t.webLook = true;
 
     // Backgrounds
-    t.bgMain            = wxColour(36, 41, 54);      // #242936 editor.bg
-    t.bgSidebar         = wxColour(31, 36, 48);      // #1F2430 ui.bg
-    t.bgToolbar         = wxColour(31, 36, 48);      // #1F2430 ui.bg
-    t.bgDialogSurface   = wxColour(36, 41, 54);      // #242936 editor.bg
-    t.bgInputField      = wxColour(28, 33, 43);      // #1C212B panel.bg
-    t.bgInputArea       = wxColour(31, 36, 48);      // #1F2430 ui.bg
+    t.bgMain            = wxColour(16, 21, 33);
+    t.bgSidebar         = wxColour(10, 18, 26);
+    t.bgToolbar         = wxColour(16, 21, 33);
+    t.bgInputField      = wxColour(21, 30, 43);      // raised surface
+    t.bgInputArea       = wxColour(21, 30, 43);
+    t.bgDialogSurface   = wxColour(21, 30, 43);
     t.modalScrim        = wxColour(0, 0, 0);
 
     // Text
-    t.textPrimary       = wxColour(204, 202, 194);   // #CCCAC2 editor.fg
-    t.textMuted         = wxColour(112, 122, 140);   // #707A8C ui.fg
+    t.textPrimary       = wxColour(230, 235, 241);
+    t.textMuted         = wxColour(142, 156, 172);
 
     // Accent / action
-    t.accentButton      = wxColour(255, 204, 102);   // #FFCC66 common.accent
-    t.accentButtonText  = wxColour(31, 36, 48);      // #1F2430 ui.bg
-    t.stopButton        = wxColour(255, 102, 102);   // #FF6666 common.error
-    t.stopButtonText    = wxColour(31, 36, 48);      // #1F2430 ui.bg
+    t.accentButton      = wxColour(128, 211, 162);   // mint
+    t.accentButtonText  = wxColour(12, 28, 20);
+    t.stopButton        = wxColour(236, 122, 122);
+    t.stopButtonText    = wxColour(35, 14, 16);
 
     // Borders
-    t.borderSubtle      = wxColour(54, 60, 74);      // fitted between ui.bg and ui.fg
+    t.borderSubtle      = wxColour(41, 50, 63);
 
     // Component backgrounds
-    t.modelPillBg       = wxColour(64, 76, 94);      // soft selected blue-gray
-    t.sidebarHover      = wxColour(42, 49, 64);      // raised surface
-    t.sidebarSelected   = wxColour(53, 64, 87);      // selected surface
+    t.modelPillBg       = wxColour(31, 52, 77);
+    t.sidebarHover      = wxColour(20, 30, 41);
+    t.sidebarSelected   = wxColour(28, 42, 58);
 
     // Attachment
-    t.attachIndicator   = wxColour(115, 208, 255);   // #73D0FF syntax.entity
-    t.attachChipBg      = wxColour(42, 49, 64);      // raised surface
+    t.attachIndicator   = wxColour(128, 211, 162);
+    t.attachChipBg      = wxColour(30, 41, 56);
 
-    // Chat — assistant body text stays on Ayu foreground; bright syntax colors stay accents.
-    t.chatUser          = wxColour(115, 208, 255);   // #73D0FF syntax.entity
-    t.chatAssistant     = wxColour(204, 202, 194);   // #CCCAC2 editor.fg
-    t.chatAssistantB    = wxColour(255, 209, 115);   // #FFD173 syntax.func
-    t.chatSystem        = wxColour(112, 122, 140);   // #707A8C ui.fg
-    t.chatThought       = wxColour(92, 103, 115);    // dimmed comment approximation
-
-    // Markdown
-    t.mdCode            = wxColour(255, 204, 102);   // #FFCC66 common.accent
-    t.mdHeading         = wxColour(92, 207, 230);    // #5CCFE6 syntax.tag
-    t.mdCodeLabel       = wxColour(112, 122, 140);   // #707A8C ui.fg
-    t.mdHorizontalRule  = wxColour(54, 60, 74);      // subtle divider
-
-    return t;
-}
-
-// ═══════════════════════════════════════════════════════════════════
-//  Cobalt2 — Wes Bos's bold blue/yellow Sublime theme
-// ═══════════════════════════════════════════════════════════════════
-//
-//  https://packagecontrol.io/packages/Theme%20-%20Cobalt2
-//
-//  Official colors include Blue (#193549), Off Blue (#0D3A58),
-//  Dark Blue (#15232D), Dusty Blue (#35434d), Yellow (#ffc600),
-//  Mint (#2AFFDF), and Light Blue (#9EFFFF).  This uses the deep
-//  blues for surfaces and yellow as the primary action accent.
-ThemeData ThemeManager::GetCobalt2Theme()
-{
-    ThemeData t;
-    t.name = "cobalt2";
-
-    // Backgrounds
-    t.bgMain            = wxColour(25, 53, 73);      // #193549 blue
-    t.bgSidebar         = wxColour(21, 35, 45);      // #15232D dark blue
-    t.bgToolbar         = wxColour(21, 35, 45);      // #15232D dark blue
-    t.bgDialogSurface   = wxColour(25, 53, 73);      // #193549 blue
-    t.bgInputField      = wxColour(13, 58, 88);      // #0D3A58 off blue
-    t.bgInputArea       = wxColour(21, 35, 45);      // #15232D dark blue
-    t.modalScrim        = wxColour(0, 0, 0);
-
-    // Text
-    t.textPrimary       = wxColour(255, 255, 255);   // crisp foreground on cobalt blue
-    t.textMuted         = wxColour(158, 255, 255);   // #9EFFFF light blue
-
-    // Accent / action
-    t.accentButton      = wxColour(255, 198, 0);     // #ffc600 yellow
-    t.accentButtonText  = wxColour(21, 35, 45);      // #15232D dark blue
-    t.stopButton        = wxColour(255, 157, 0);     // #FF9D00 orange
-    t.stopButtonText    = wxColour(21, 35, 45);      // #15232D dark blue
-
-    // Borders
-    t.borderSubtle      = wxColour(53, 67, 77);      // #35434d dusty blue
-
-    // Component backgrounds
-    t.modelPillBg       = wxColour(13, 58, 88);      // #0D3A58 off blue
-    t.sidebarHover      = wxColour(13, 58, 88);      // #0D3A58 off blue
-    t.sidebarSelected   = wxColour(53, 67, 77);      // #35434d dusty blue
-
-    // Attachment
-    t.attachIndicator   = wxColour(42, 255, 223);    // #2AFFDF mint
-    t.attachChipBg      = wxColour(13, 58, 88);      // #0D3A58 off blue
-
-    // Chat — assistant body text remains white; Cobalt colors become accents.
-    t.chatUser          = wxColour(158, 255, 255);   // #9EFFFF light blue
-    t.chatAssistant     = wxColour(255, 255, 255);   // white foreground
-    t.chatAssistantB    = wxColour(255, 198, 0);     // #ffc600 yellow
-    t.chatSystem        = wxColour(158, 255, 255);   // #9EFFFF light blue
-    t.chatThought       = wxColour(99, 142, 160);    // dimmed light-blue approximation
+    // Chat messages
+    t.chatUser          = wxColour(72, 136, 196);    // tints the user bubble
+    t.chatAssistant     = t.textPrimary;
+    t.chatAssistantB    = wxColour(232, 168, 124);   // coral for model B
+    t.chatSystem        = wxColour(142, 156, 172);
+    t.chatThought       = wxColour(128, 141, 157);
 
     // Markdown
-    t.mdCode            = wxColour(255, 198, 0);     // #ffc600 yellow
-    t.mdHeading         = wxColour(42, 255, 223);    // #2AFFDF mint
-    t.mdCodeLabel       = wxColour(158, 255, 255);   // #9EFFFF light blue
-    t.mdHorizontalRule  = wxColour(53, 67, 77);      // #35434d dusty blue
-
-    return t;
-}
-
-// ═══════════════════════════════════════════════════════════════════
-//  One Dark — Atom-inspired developer classic
-// ═══════════════════════════════════════════════════════════════════
-//
-//  https://github.com/joshdick/onedark.vim
-//
-//  The palette reference measures Atom One Dark's core colors:
-//  background #282c34, foreground #abb2bf, comment #5c6370,
-//  blue #61afef, green #98c379, yellow #e5c07b, red #e06c75,
-//  magenta #c678dd, and cyan #56b6c2.
-ThemeData ThemeManager::GetOneDarkTheme()
-{
-    ThemeData t;
-    t.name = "one-dark";
-
-    // Backgrounds
-    t.bgMain            = wxColour(40, 44, 52);      // #282c34 background
-    t.bgSidebar         = wxColour(33, 37, 43);      // #21252b Atom UI side surface
-    t.bgToolbar         = wxColour(33, 37, 43);      // #21252b Atom UI side surface
-    t.bgDialogSurface   = wxColour(44, 50, 60);      // #2c323c cursor gray
-    t.bgInputField      = wxColour(62, 68, 82);      // #3e4452 menu/visual gray
-    t.bgInputArea       = wxColour(33, 37, 43);      // #21252b Atom UI side surface
-    t.modalScrim        = wxColour(0, 0, 0);
-
-    // Text
-    t.textPrimary       = wxColour(171, 178, 191);   // #abb2bf foreground/white
-    t.textMuted         = wxColour(92, 99, 112);     // #5c6370 comment gray
-
-    // Accent / action
-    t.accentButton      = wxColour(97, 175, 239);    // #61afef blue
-    t.accentButtonText  = wxColour(40, 44, 52);      // #282c34 background
-    t.stopButton        = wxColour(224, 108, 117);   // #e06c75 red
-    t.stopButtonText    = wxColour(40, 44, 52);      // #282c34 background
-
-    // Borders
-    t.borderSubtle      = wxColour(62, 68, 82);      // #3e4452 menu/visual gray
-
-    // Component backgrounds
-    t.modelPillBg       = wxColour(62, 68, 82);      // #3e4452 menu/visual gray
-    t.sidebarHover      = wxColour(44, 50, 60);      // #2c323c cursor gray
-    t.sidebarSelected   = wxColour(62, 68, 82);      // #3e4452 menu/visual gray
-
-    // Attachment
-    t.attachIndicator   = wxColour(86, 182, 194);    // #56b6c2 cyan
-    t.attachChipBg      = wxColour(59, 64, 72);      // #3b4048 special gray
-
-    // Chat — assistant body text uses foreground; syntax colors remain accents.
-    t.chatUser          = wxColour(97, 175, 239);    // #61afef blue
-    t.chatAssistant     = wxColour(171, 178, 191);   // #abb2bf foreground
-    t.chatAssistantB    = wxColour(229, 192, 123);   // #e5c07b yellow
-    t.chatSystem        = wxColour(92, 99, 112);     // #5c6370 comment gray
-    t.chatThought       = wxColour(92, 99, 112);     // #5c6370 comment gray
-
-    // Markdown
-    t.mdCode            = wxColour(229, 192, 123);   // #e5c07b yellow
-    t.mdHeading         = wxColour(198, 120, 221);   // #c678dd magenta
-    t.mdCodeLabel       = wxColour(118, 126, 142);   // #5c6370 lifted: was ~2.3:1 on bg
-    t.mdHorizontalRule  = wxColour(62, 68, 82);      // #3e4452 menu/visual gray
+    t.mdCode            = wxColour(232, 190, 100);   // amber
+    t.mdHeading         = wxColour(240, 244, 248);
+    t.mdCodeLabel       = wxColour(120, 134, 151);
+    t.mdHorizontalRule  = wxColour(52, 63, 79);
 
     return t;
 }
@@ -626,6 +460,130 @@ ThemeData ThemeManager::GetDraculaTheme()
     t.mdHeading         = wxColour(255, 121, 198);   // #FF79C6 pink
     t.mdCodeLabel       = wxColour(98, 114, 164);    // #6272A4
     t.mdHorizontalRule  = wxColour(68, 71, 90);      // #44475A
+
+    return t;
+}
+
+
+// ═══════════════════════════════════════════════════════════════════
+//  Nord Light — bright Snow Storm variant using the Nord palette
+// ═══════════════════════════════════════════════════════════════════
+//
+//  Nord's Snow Storm colors make good light surfaces, while Frost and
+//  Aurora still provide the same blue/green/orange identity as the dark
+//  Nord theme.  A few chat colors are slightly darkened versions of the
+//  published accents so message text stays readable on bright surfaces.
+ThemeData ThemeManager::GetNordLightTheme()
+{
+    ThemeData t;
+    t.name = "nord-light";
+
+    // Backgrounds — Snow Storm
+    t.bgMain            = wxColour(236, 239, 244);   // #ECEFF4 nord6
+    t.bgSidebar         = wxColour(229, 233, 240);   // #E5E9F0 nord5
+    t.bgToolbar         = wxColour(216, 222, 233);   // #D8DEE9 nord4
+    t.bgDialogSurface   = wxColour(229, 233, 240);   // #E5E9F0 nord5
+    t.bgInputField      = wxColour(255, 255, 255);   // White input well for contrast
+    t.bgInputArea       = wxColour(216, 222, 233);   // #D8DEE9 nord4
+    t.modalScrim        = wxColour(0, 0, 0);
+
+    // Text — Polar Night
+    t.textPrimary       = wxColour(46, 52, 64);      // #2E3440 nord0
+    t.textMuted         = wxColour(76, 86, 106);     // #4C566A nord3
+
+    // Accent / action — Frost / Aurora
+    t.accentButton      = wxColour(94, 129, 172);    // #5E81AC nord10, stronger on light surfaces
+    t.accentButtonText  = wxColour(255, 255, 255);   // White
+    t.stopButton        = wxColour(191, 97, 106);    // #BF616A nord11
+    t.stopButtonText    = wxColour(255, 255, 255);   // White
+
+    // Borders
+    t.borderSubtle      = wxColour(180, 188, 202);   // Softened Snow Storm edge
+
+    // Component backgrounds
+    t.modelPillBg       = wxColour(216, 229, 238);   // Pale Frost-tinted pill
+    t.sidebarHover      = wxColour(216, 222, 233);   // #D8DEE9 nord4
+    t.sidebarSelected   = wxColour(196, 213, 229);   // Light Frost selection tint
+
+    // Attachment
+    t.attachIndicator   = wxColour(94, 129, 172);    // #5E81AC nord10
+    t.attachChipBg      = wxColour(216, 229, 238);   // Pale Frost-tinted chip
+
+    // Chat message colors — contrast-tuned Frost / Aurora
+    t.chatUser          = wxColour(69, 104, 150);    // Darkened Frost blue
+    t.chatAssistant     = wxColour(46, 52, 64);      // #2E3440 nord0 plain assistant text
+    t.chatAssistantB    = wxColour(160, 89, 58);     // Darkened Aurora orange
+    t.chatSystem        = wxColour(94, 104, 124);    // Muted Polar Night
+    t.chatThought       = wxColour(112, 122, 142);   // Softer muted text
+
+    // Markdown
+    t.mdCode            = wxColour(143, 103, 0);     // Darkened Aurora yellow
+    t.mdHeading         = wxColour(46, 52, 64);      // #2E3440 nord0
+    t.mdCodeLabel       = wxColour(94, 104, 124);    // Muted Polar Night
+    t.mdHorizontalRule  = wxColour(180, 188, 202);   // Softened Snow Storm edge
+
+    return t;
+}
+
+
+// ═══════════════════════════════════════════════════════════════════
+//  Rose Pine Dawn — warm, elegant light variant of Rose Pine
+// ═══════════════════════════════════════════════════════════════════
+//
+//  https://rosepinetheme.com/palette/ingredients/
+//
+//  Dawn uses cream backgrounds (base/surface/overlay), a muted purple
+//  foreground family (text/subtle/muted), and soft rose/iris/foam/pine
+//  accents.  This keeps assistant text on Dawn's Text color so the
+//  theme feels calm and readable rather than syntax-colored.
+ThemeData ThemeManager::GetRosePineDawnTheme()
+{
+    ThemeData t;
+    t.name = "rose-pine-dawn";
+
+    // Backgrounds
+    t.bgMain            = wxColour(250, 244, 237);   // #faf4ed base
+    t.bgSidebar         = wxColour(255, 250, 243);   // #fffaf3 surface
+    t.bgToolbar         = wxColour(255, 250, 243);   // #fffaf3 surface
+    t.bgDialogSurface   = wxColour(255, 250, 243);   // #fffaf3 surface
+    t.bgInputField      = wxColour(242, 233, 225);   // #f2e9e1 overlay
+    t.bgInputArea       = wxColour(244, 237, 232);   // #f4ede8 highlight low
+    t.modalScrim        = wxColour(0, 0, 0);
+
+    // Text
+    t.textPrimary       = wxColour(87, 82, 121);     // #575279 text
+    t.textMuted         = wxColour(121, 117, 147);   // #797593 subtle
+
+    // Accent / action — Iris / Love
+    t.accentButton      = wxColour(144, 122, 169);   // #907aa9 iris
+    t.accentButtonText  = wxColour(255, 250, 243);   // #fffaf3 surface
+    t.stopButton        = wxColour(180, 99, 122);    // #b4637a love
+    t.stopButtonText    = wxColour(255, 250, 243);   // #fffaf3 surface
+
+    // Borders
+    t.borderSubtle      = wxColour(223, 218, 217);   // #dfdad9 highlight med
+
+    // Component backgrounds
+    t.modelPillBg       = wxColour(223, 218, 217);   // #dfdad9 highlight med
+    t.sidebarHover      = wxColour(242, 233, 225);   // #f2e9e1 overlay
+    t.sidebarSelected   = wxColour(223, 218, 217);   // #dfdad9 highlight med
+
+    // Attachment
+    t.attachIndicator   = wxColour(86, 148, 159);    // #56949f foam
+    t.attachChipBg      = wxColour(242, 233, 225);   // #f2e9e1 overlay
+
+    // Chat — assistant body text uses Dawn Text; decorative colors remain accents.
+    t.chatUser          = wxColour(40, 105, 131);    // #286983 pine
+    t.chatAssistant     = wxColour(87, 82, 121);     // #575279 text
+    t.chatAssistantB    = wxColour(234, 157, 52);    // #ea9d34 gold
+    t.chatSystem        = wxColour(152, 147, 165);   // #9893a5 muted
+    t.chatThought       = wxColour(121, 117, 147);   // #797593 subtle
+
+    // Markdown
+    t.mdCode            = wxColour(215, 130, 126);   // #d7827e rose
+    t.mdHeading         = wxColour(144, 122, 169);   // #907aa9 iris
+    t.mdCodeLabel       = wxColour(130, 125, 155);   // #9893a5 deepened: was ~2.7:1 on bg
+    t.mdHorizontalRule  = wxColour(223, 218, 217);   // #dfdad9 highlight med
 
     return t;
 }
@@ -704,125 +662,3 @@ ThemeData ThemeManager::GetTokyoNightTheme()
     return t;
 }
 
-// ═══════════════════════════════════════════════════════════════════
-//  Rose Pine Moon — the mid-dark variant of Rose Pine
-// ═══════════════════════════════════════════════════════════════════
-//
-//  Moon is slightly lighter than the main Rose Pine, with cooler
-//  blue-leaning backgrounds and a couple of subtly different accent
-//  shades (rose shifts warmer to #ea9a97, pine brightens to #3e8fb0).
-//  Same role mapping as Rose Pine — Iris on accent, Love on stop.
-ThemeData ThemeManager::GetRosePineMoonTheme()
-{
-    ThemeData t;
-    t.name = "rose-pine-moon";
-
-    // Backgrounds
-    t.bgMain            = wxColour(35, 33, 54);      // #232136 base
-    t.bgSidebar         = wxColour(42, 39, 63);      // #2a273f surface
-    t.bgToolbar         = wxColour(42, 39, 63);      // #2a273f surface
-    t.bgDialogSurface   = wxColour(42, 39, 63);      // #2a273f surface
-    t.bgInputField      = wxColour(57, 53, 82);      // #393552 overlay
-    t.bgInputArea       = wxColour(42, 39, 63);      // #2a273f surface
-    t.modalScrim        = wxColour(0, 0, 0);
-
-    // Text
-    t.textPrimary       = wxColour(224, 222, 244);   // #e0def4 text
-    t.textMuted         = wxColour(144, 140, 170);   // #908caa subtle
-
-    // Accent — Iris
-    t.accentButton      = wxColour(196, 167, 231);   // #c4a7e7 iris
-    t.accentButtonText  = wxColour(35, 33, 54);      // #232136 base
-    t.stopButton        = wxColour(235, 111, 146);   // #eb6f92 love
-    t.stopButtonText    = wxColour(224, 222, 244);   // #e0def4
-
-    // Borders
-    t.borderSubtle      = wxColour(57, 53, 82);      // #393552 overlay
-
-    // Component backgrounds
-    t.modelPillBg       = wxColour(62, 143, 176);    // #3e8fb0 pine (brighter in moon)
-    t.sidebarHover      = wxColour(57, 53, 82);      // #393552 overlay
-    t.sidebarSelected   = wxColour(68, 65, 90);      // slightly above overlay
-
-    // Attachment
-    t.attachIndicator   = wxColour(156, 207, 216);   // #9ccfd8 foam
-    t.attachChipBg      = wxColour(57, 53, 82);      // #393552 overlay
-
-    // Chat — assistant body text uses Rose Pine Moon text; rose/gold/foam stay accents.
-    t.chatUser          = wxColour(156, 207, 216);   // #9ccfd8 foam
-    t.chatAssistant     = wxColour(224, 222, 244);   // #e0def4 text plain assistant text
-    t.chatAssistantB    = wxColour(246, 193, 119);   // #f6c177 gold
-    t.chatSystem        = wxColour(110, 106, 134);   // #6e6a86 muted
-    t.chatThought       = wxColour(110, 106, 134);   // #6e6a86 muted
-
-    // Markdown
-    t.mdCode            = wxColour(246, 193, 119);   // #f6c177 gold
-    t.mdHeading         = wxColour(196, 167, 231);   // #c4a7e7 iris
-    t.mdCodeLabel       = wxColour(110, 106, 134);   // #6e6a86
-    t.mdHorizontalRule  = wxColour(57, 53, 82);      // #393552 overlay
-
-    return t;
-}
-
-
-// ═══════════════════════════════════════════════════════════════════
-//  Rose Pine Dawn — warm, elegant light variant of Rose Pine
-// ═══════════════════════════════════════════════════════════════════
-//
-//  https://rosepinetheme.com/palette/ingredients/
-//
-//  Dawn uses cream backgrounds (base/surface/overlay), a muted purple
-//  foreground family (text/subtle/muted), and soft rose/iris/foam/pine
-//  accents.  This keeps assistant text on Dawn's Text color so the
-//  theme feels calm and readable rather than syntax-colored.
-ThemeData ThemeManager::GetRosePineDawnTheme()
-{
-    ThemeData t;
-    t.name = "rose-pine-dawn";
-
-    // Backgrounds
-    t.bgMain            = wxColour(250, 244, 237);   // #faf4ed base
-    t.bgSidebar         = wxColour(255, 250, 243);   // #fffaf3 surface
-    t.bgToolbar         = wxColour(255, 250, 243);   // #fffaf3 surface
-    t.bgDialogSurface   = wxColour(255, 250, 243);   // #fffaf3 surface
-    t.bgInputField      = wxColour(242, 233, 225);   // #f2e9e1 overlay
-    t.bgInputArea       = wxColour(244, 237, 232);   // #f4ede8 highlight low
-    t.modalScrim        = wxColour(0, 0, 0);
-
-    // Text
-    t.textPrimary       = wxColour(87, 82, 121);     // #575279 text
-    t.textMuted         = wxColour(121, 117, 147);   // #797593 subtle
-
-    // Accent / action — Iris / Love
-    t.accentButton      = wxColour(144, 122, 169);   // #907aa9 iris
-    t.accentButtonText  = wxColour(255, 250, 243);   // #fffaf3 surface
-    t.stopButton        = wxColour(180, 99, 122);    // #b4637a love
-    t.stopButtonText    = wxColour(255, 250, 243);   // #fffaf3 surface
-
-    // Borders
-    t.borderSubtle      = wxColour(223, 218, 217);   // #dfdad9 highlight med
-
-    // Component backgrounds
-    t.modelPillBg       = wxColour(223, 218, 217);   // #dfdad9 highlight med
-    t.sidebarHover      = wxColour(242, 233, 225);   // #f2e9e1 overlay
-    t.sidebarSelected   = wxColour(223, 218, 217);   // #dfdad9 highlight med
-
-    // Attachment
-    t.attachIndicator   = wxColour(86, 148, 159);    // #56949f foam
-    t.attachChipBg      = wxColour(242, 233, 225);   // #f2e9e1 overlay
-
-    // Chat — assistant body text uses Dawn Text; decorative colors remain accents.
-    t.chatUser          = wxColour(40, 105, 131);    // #286983 pine
-    t.chatAssistant     = wxColour(87, 82, 121);     // #575279 text
-    t.chatAssistantB    = wxColour(234, 157, 52);    // #ea9d34 gold
-    t.chatSystem        = wxColour(152, 147, 165);   // #9893a5 muted
-    t.chatThought       = wxColour(121, 117, 147);   // #797593 subtle
-
-    // Markdown
-    t.mdCode            = wxColour(215, 130, 126);   // #d7827e rose
-    t.mdHeading         = wxColour(144, 122, 169);   // #907aa9 iris
-    t.mdCodeLabel       = wxColour(130, 125, 155);   // #9893a5 deepened: was ~2.7:1 on bg
-    t.mdHorizontalRule  = wxColour(223, 218, 217);   // #dfdad9 highlight med
-
-    return t;
-}

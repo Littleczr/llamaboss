@@ -1,3 +1,27 @@
+# LlamaBoss 0.1.36 - Patch Notes
+
+This release skips 0.1.32 to 0.1.35 because the Windows 0.1.31 app reported itself as 0.1.35. Going to 0.1.36 lets the update check offer it to everyone.
+
+## Highlights
+
+- **A modern web-style look.** The new LlamaBoss Web theme puts your messages in bubbles, shows each tool call as a one-line card that opens when you click it, and gives the message box a rounded, floating shape.
+- **Make your own theme.** Import a six-color theme from a file or the clipboard. LlamaBoss works out the other colors and keeps the text readable.
+- **A typing llama.** Turn on "Show the typing llama" in Settings and a llama sits on top of the message box. It thinks, uses its mouse while tools run and types while the model answers. It is off by default.
+
+## Appearance
+
+- The theme list is shorter: Dark, Light, System, LlamaBoss Web, Dracula, Nord, Nord Light, Retro Hi-Fi, Rose Pine Dawn, Tokyo Night and Custom.
+- Ayu Mirage, Cobalt2, One Dark and Rose Pine Moon were removed. If you used one, LlamaBoss switches to the closest theme still in the list.
+- A blank line now separates the model's thinking from its answer in every theme.
+
+## Models
+
+- The Windows installer bundles llama.cpp b13580 (was b12974), which adds Muse Glimmer 1.5 support, including images when the model's mmproj file is installed.
+
+## Agent and chat
+
+- In long agent chats, shortened copies of old tool calls no longer lead the model to repeat the shortened text and have its next tool call rejected.
+
 # LlamaBoss 0.1.31 - Patch Notes
 
 ## Highlights

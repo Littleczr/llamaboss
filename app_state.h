@@ -93,6 +93,10 @@ public:
 
     // Context details panel (ctx meter click) open when the app last
     // closed; reopened at launch.  Persisted.  Default: false.
+    // Typing llama above the message box (lb_bongo_llama.h); off by default.
+    bool GetTypingLlamaOn() const { return m_typingLlamaOn; }
+    void SetTypingLlamaOn(bool on);
+
     bool GetContextHudOpen() const { return m_contextHudOpen; }
     void SetContextHudOpen(bool open);
 
@@ -238,6 +242,7 @@ private:
     int         m_fontSize = 15;   // points — default chat font size
     bool        m_agentDefaultOn = false;  // seed for new chats / app launches
     bool        m_contextMeterOn = true;   // top-bar context occupancy readout
+    bool        m_typingLlamaOn = false;
     bool        m_contextHudOpen = false;  // context panel open at last exit
     bool        m_kvCacheQ8 = true;        // q8_0 KV cache on local launches
     bool        m_mtpEnabled = true;       // auto MTP detection on local launches
@@ -273,6 +278,7 @@ private:
     static const char* CONFIG_AGENT_DEFAULT_ON_KEY;
     static const char* CONFIG_CONTEXT_METER_KEY;
     static const char* CONFIG_CONTEXT_HUD_OPEN_KEY;
+    static const char* CONFIG_TYPING_LLAMA_KEY;
     static const char* CONFIG_KV_CACHE_Q8_KEY;
     static const char* CONFIG_MTP_ENABLED_KEY;
     static const char* CONFIG_AGENT_MAX_TOOL_STEPS_KEY;

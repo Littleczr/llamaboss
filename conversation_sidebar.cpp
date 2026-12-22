@@ -5,6 +5,7 @@
 #include "conversation_sidebar.h"
 #include "lb_ui_font.h"   // LbUiPt: macOS point-size parity
 #include "lb_ascii.h"
+#include "lb_web_look.h"
 #include "chat_history.h"
 #include "theme.h"
 #include "lb_hover_tile.h"
@@ -297,6 +298,7 @@ wxColour SidebarPrimaryButtonBackground(const ThemeData& theme)
     // theme accents (Nord's accent is intentionally pale cyan, for example).
     // Pull pale accents toward LlamaBoss blue while retaining enough of the
     // active theme's original hue to keep the sidebar theme-aware.
+    if (theme.name == "custom") return theme.accentButton;   // exactly as picked
     const wxColour brandBlue(43, 105, 210);
     const int brandWeight =
         SidebarColourBrightness(theme.accentButton) > 160 ? 48 : 18;
@@ -310,6 +312,7 @@ wxColour SidebarSearchBackground(const ThemeData& theme)
 
 wxColour SidebarCardBackground(const ThemeData& theme)
 {
+    if (theme.webLook) return theme.bgSidebar;   // rows are flat until active
     // A slightly lifted surface, but closer to the sidebar canvas than the
     // full dialog surface.  This keeps individual cards legible without the
     // heavy stacked-block appearance of the first prototype.
@@ -569,13 +572,18 @@ ConversationSidebar::ConversationSidebar(wxWindow* parent,
     auto* contentSizer = new wxBoxSizer(wxVERTICAL);
 
     // "+ New Chat" button
-    m_newChatButton = new wxButton(m_content, wxID_ANY, "+ New Chat",
+    m_newChatFrame = new LbWebLook::RoundPanel(m_content);
+    m_newChatButton = new wxButton(m_newChatFrame, wxID_ANY, "+ New Chat",
         wxDefaultPosition, wxSize(-1, 42), wxBORDER_NONE);
     m_newChatButton->SetBackgroundColour(
         SidebarPrimaryButtonBackground(theme));
-    m_newChatButton->SetForegroundColour(wxColour(255, 255, 255));
+    m_newChatButton->SetForegroundColour(theme.name == "custom"
+        ? theme.accentButtonText : wxColour(255, 255, 255));
     m_newChatButton->SetFont(SidebarMonoFont(11, wxFONTWEIGHT_MEDIUM));
-    contentSizer->Add(m_newChatButton, 0, wxEXPAND | wxALL, 8);
+    auto* newChatSizer = new wxBoxSizer(wxVERTICAL);
+    newChatSizer->Add(m_newChatButton, 1, wxEXPAND | wxALL, 0);
+    m_newChatFrame->SetSizer(newChatSizer);
+    contentSizer->Add(m_newChatFrame, 0, wxEXPAND | wxALL, 8);
 
     // "+ New Window" button — shorter and regular-weight so New Chat
     // keeps visual priority, but same colors as New Chat so the pair
@@ -679,6 +687,7 @@ ConversationSidebar::ConversationSidebar(wxWindow* parent,
 
     m_panel->SetSizer(outerSizer);
     m_panel->Hide();  // Start collapsed
+    ApplyLook();
 
     // ── Bind drag-resize events on the border handle ──────────────
     m_border->Bind(wxEVT_LEFT_DOWN, [this](wxMouseEvent& e) {
@@ -724,6 +733,12 @@ ConversationSidebar::ConversationSidebar(wxWindow* parent,
             m_callbacks.onNewChatClicked();
     });
 
+    // The rounded edge around the button belongs to the same target.
+    m_newChatFrame->Bind(wxEVT_LEFT_UP, [this](wxMouseEvent&) {
+        if (m_theme->webLook && m_callbacks.onNewChatClicked)
+            m_callbacks.onNewChatClicked();
+    });
+
     m_newWindowButton->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
         if (m_callbacks.onNewWindowClicked)
             m_callbacks.onNewWindowClicked();
@@ -734,7 +749,9 @@ ConversationSidebar::ConversationSidebar(wxWindow* parent,
     LbHoverTile::Bind(
         m_newWindowButton,
         [this]() -> const ThemeData& { return *m_theme; },
-        [](const ThemeData& t) { return t.bgDialogSurface; });
+        [](const ThemeData& t) {
+            return t.webLook ? t.bgSidebar : t.bgDialogSurface;
+        });
 
     // Archive strip: click anywhere on it to enter / leave the archive.  Hover is
     // evaluated like the conversation cards: leave is deferred and checked
@@ -1444,7 +1461,8 @@ void ConversationSidebar::ApplyTheme(const ThemeData& theme)
     m_content->SetBackgroundColour(theme.bgSidebar);
     m_newChatButton->SetBackgroundColour(
         SidebarPrimaryButtonBackground(theme));
-    m_newChatButton->SetForegroundColour(wxColour(255, 255, 255));
+    m_newChatButton->SetForegroundColour(theme.name == "custom"
+        ? theme.accentButtonText : wxColour(255, 255, 255));
     m_newWindowButton->SetBackgroundColour(theme.bgDialogSurface);
     m_newWindowButton->SetForegroundColour(theme.textPrimary);
     m_searchBox->SetBackgroundColour(SidebarSearchBackground(theme));
@@ -1454,6 +1472,8 @@ void ConversationSidebar::ApplyTheme(const ThemeData& theme)
     if (m_scrollRail) m_scrollRail->ApplyTheme();
     ApplyArchiveHeaderAppearance(false);
     m_border->SetBackgroundColour(theme.borderSubtle);
+
+    ApplyLook();
 
     // Cached rows do not get rebuilt on theme changes, so recolor every
     // child surface and then re-apply the active/selected visual state.
@@ -1465,6 +1485,7 @@ void ConversationSidebar::ApplyTheme(const ThemeData& theme)
         // The custom-painted action dots take both background and foreground
         // from ApplyRowAppearance below, including whether the dots should be
         // painted for the current hover/active/selected state.
+        ApplyRowLook(row);
         ApplyRowAppearance(row, false);
     }
 
@@ -1493,7 +1514,9 @@ void ConversationSidebar::ApplyTheme(const ThemeData& theme)
             header.label->SetBackgroundColour(theme.bgSidebar);
             header.label->SetForegroundColour(theme.textMuted);
         }
+        ApplyDateHeaderLook(header);
     }
+    m_listSizer->Layout();
 
     RefreshAllRowBackgrounds();
     m_listWindow->Refresh();
@@ -1503,8 +1526,63 @@ void ConversationSidebar::ApplyTheme(const ThemeData& theme)
 //  Row appearance logic
 // ═══════════════════════════════════════════════════════════════════
 
+void ConversationSidebar::ApplyLook()
+{
+    const bool web = m_theme->webLook;
+    if (web) {
+        m_newChatButton->SetBackgroundColour(m_theme->bgInputField);
+        m_newChatButton->SetForegroundColour(m_theme->textPrimary);
+        m_newWindowButton->SetBackgroundColour(m_theme->bgSidebar);
+        m_newWindowButton->SetForegroundColour(m_theme->textMuted);
+        m_border->SetBackgroundColour(m_theme->bgSidebar);
+    }
+    m_newChatFrame->SetBackgroundColour(
+        web ? m_theme->bgInputField : m_theme->bgSidebar);
+    m_newChatFrame->SetRounded(web ? 10 : 0, m_theme->borderSubtle);
+    if (wxSizerItem* item = m_newChatFrame->GetSizer()->GetItem(m_newChatButton))
+        item->SetBorder(web ? m_newChatFrame->FromDIP(3) : 0);
+    m_newChatFrame->Layout();
+    m_content->Layout();
+}
+
+void ConversationSidebar::ApplyRowLook(RowWidgets& row)
+{
+    if (!row.panel) return;
+    const bool web = m_theme->webLook;
+    row.panel->SetRounded(web ? 8 : 0, wxNullColour);
+    // The rounded highlight replaces the edge bar and the icon tile; project
+    // colour still shows in the row's project tag.
+    if (row.accentBar) row.accentBar->Show(!web);
+    if (row.iconPanel) row.iconPanel->Show(!web);
+    if (row.titleLabel) {
+        wxFont font = SidebarMonoFont(web ? 10 : 11,
+            web ? wxFONTWEIGHT_NORMAL : wxFONTWEIGHT_BOLD);
+        row.titleLabel->SetFont(font);
+        if (wxSizer* text = row.titleLabel->GetContainingSizer())
+            if (wxSizer* content = row.panel->GetSizer()->GetItem(size_t(1))->GetSizer())
+                if (wxSizerItem* item = content->GetItem(text)) {
+                    item->SetFlag(wxEXPAND | wxRIGHT | (web ? wxLEFT : 0));
+                    item->SetBorder(web ? 12 : 6);
+                }
+    }
+    row.panel->SetMinSize(wxSize(-1, web ? 58 : 66));
+    row.panel->Layout();
+}
+
+void ConversationSidebar::ApplyDateHeaderLook(DateHeaderWidgets& header)
+{
+    if (header.indent) header.indent->AssignSpacer(m_theme->webLook ? 12 : 54, 0);
+    if (header.panel) header.panel->Layout();
+}
+
 wxColour ConversationSidebar::GetRowBackground(const std::string& filePath) const
 {
+    if (m_theme->webLook) {
+        if (filePath == m_activeFilePath) return m_theme->sidebarSelected;
+        if (IsSelected(filePath))
+            return MixSidebarColour(m_theme->bgSidebar, m_theme->accentButton, 22);
+        return m_theme->bgSidebar;
+    }
     const wxColour base = SidebarCardBackground(*m_theme);
 
     // Active chat: tint the entire card with the current theme's primary
@@ -1532,7 +1610,8 @@ void ConversationSidebar::ApplyRowAppearance(RowWidgets& row, bool hovered)
         // Exactly the toolbar icons' hover colour (lb_hover_tile.h), so a
         // hovered chat matches a hovered ⓘ / ⚙.  The old mix toward
         // sidebarHover was nearly invisible in Nord (2-3 RGB levels).
-        cardBg = LbHoverTile::Highlight(*m_theme);
+        cardBg = m_theme->webLook ? m_theme->sidebarHover
+                                  : LbHoverTile::Highlight(*m_theme);
     }
 
     row.panel->SetBackgroundColour(cardBg);
@@ -2538,10 +2617,10 @@ ConversationSidebar::CreateDateHeader(const std::string& groupId,
     // 54 as the border while also specifying wxTOP | wxBOTTOM applies that
     // same 54 px to the vertical edges, which pushes the label outside this
     // 24 px header panel and leaves only a blank gap visible.
-    sizer->AddSpacer(54);
+    header.indent = sizer->AddSpacer(54);
     sizer->Add(header.label, 0, wxALIGN_CENTER_VERTICAL);
     header.panel->SetSizer(sizer);
-    header.panel->Layout();
+    ApplyDateHeaderLook(header);
     return header;
 }
 
@@ -2683,7 +2762,7 @@ ConversationSidebar::CreateRow(const ConversationEntry& entry)
     row.displayedTime = RelativeTimeString(entry.modTime);
 
     // ── Card shell ──────────────────────────────────────────────
-    row.panel = new wxPanel(m_listWindow, wxID_ANY);
+    row.panel = new LbWebLook::RoundPanel(m_listWindow);
     row.panel->SetName(wxString::FromUTF8(entry.filePath));
     row.panel->SetMinSize(wxSize(-1, 66));
     row.panel->SetCursor(wxCursor(wxCURSOR_HAND));
@@ -2789,6 +2868,7 @@ ConversationSidebar::CreateRow(const ConversationEntry& entry)
     cardSizer->Add(contentSizer, 1, wxEXPAND);
     row.panel->SetSizer(cardSizer);
 
+    ApplyRowLook(row);
     ApplyRowAppearance(row, false);
 
     // ── Selection / open handling ───────────────────────────────

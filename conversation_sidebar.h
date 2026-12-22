@@ -36,6 +36,7 @@
 #include <unordered_map>
 
 class LbScrollRail;   // lb_scroll_rail.h
+namespace LbWebLook { class RoundPanel; }   // lb_web_look.h
 
 // Forward declarations
 struct ThemeData;
@@ -155,7 +156,7 @@ private:
     };
 
     struct RowWidgets {
-        wxPanel*      panel = nullptr;
+        LbWebLook::RoundPanel* panel = nullptr;
         wxPanel*      accentBar = nullptr;   // Thin active/selection indicator
         wxPanel*      iconPanel = nullptr;   // Compact conversation icon tile
         wxStaticText* iconLabel = nullptr;
@@ -205,6 +206,7 @@ private:
 
     struct DateHeaderWidgets {
         wxPanel*      panel = nullptr;
+        wxSizerItem*  indent = nullptr;     // lines the label up with titles
         wxStaticText* label = nullptr;
 
         std::string key;            // groupId + separator + dateBucketId
@@ -228,6 +230,7 @@ private:
     // cramped.  The sidebar remains resizable and still caps at 600 px.
     static constexpr int MIN_WIDTH = 300;
     static constexpr int MAX_WIDTH = 600;
+    LbWebLook::RoundPanel* m_newChatFrame = nullptr;  // outline around it (web look)
     wxButton*         m_newChatButton;    // "+ New Chat" button
     wxButton*         m_newWindowButton;  // "+ New Window" button (secondary weight)
     wxTextCtrl*       m_searchBox;        // Search/filter conversations
@@ -375,6 +378,12 @@ private:
     void ScrollPathIntoView(const std::string& path);
     wxColour GetRowBackground(const std::string& filePath) const;
     void ApplyRowAppearance(RowWidgets& row, bool hovered = false);
+
+    // Shape changes for ThemeData::webLook: outlined New Chat, rounded rows
+    // without the icon tile.  Colours stay in the functions above.
+    void ApplyLook();
+    void ApplyRowLook(RowWidgets& row);
+    void ApplyDateHeaderLook(DateHeaderWidgets& header);
     void RefreshAllRowBackgrounds();
 
     // Search helpers
