@@ -189,7 +189,7 @@ When the login keychain has an "Apple Development" (or, failing that, a self-sig
 | 5 | Remote endpoint streams; stop works | **Verified** streaming with OpenRouter GPT 6 Luna (2026-10-11 onward). Stop during a remote stream verified (2026-10-13) |
 | 6 | Shell and Python tools | **Done**: zsh shell tool (2026-10-11), Python helpers and scripts (2026-10-11), `py` session (2026-10-12), web fetch (2026-10-12), bundled Python runtime (2026-10-13) |
 | 7 | File-tool boundaries, protected credentials, packaged app | Credentials in the Keychain **verified**; packaged, notarized app **done** (2026-10-12). File-tool boundary cases (symlinks, case-sensitive volumes) implemented, not systematically tested |
-| 8 | Public Mac release | **Done 2026-10-12**: 0.1.36 notarized and published 2026-12-21 (R2; site 0.2.20 in preview). 0.1.31 notarized and published 2026-12-17 (R2 + site 0.2.18). 0.1.30 notarized and published 2026-12-02 (R2 + site 0.2.17). Beta 0.1.23 on R2 and llamaboss.com. 0.1.24 with the bundled Python notarized and published 2026-10-13 (R2 + site 0.2.9). 0.1.25 notarized and published 2026-10-15 (R2 + site 0.2.11). 0.1.29 notarized and published 2026-11-12 (R2 + site 0.2.14, Mac-only; Windows still 0.1.27) |
+| 8 | Public Mac release | **Done 2026-10-12**: 0.1.36 notarized and published 2026-12-21 (R2 + site 0.2.20). 0.1.31 notarized and published 2026-12-17 (R2 + site 0.2.18). 0.1.30 notarized and published 2026-12-02 (R2 + site 0.2.17). Beta 0.1.23 on R2 and llamaboss.com. 0.1.24 with the bundled Python notarized and published 2026-10-13 (R2 + site 0.2.9). 0.1.25 notarized and published 2026-10-15 (R2 + site 0.2.11). 0.1.29 notarized and published 2026-11-12 (R2 + site 0.2.14, Mac-only; Windows still 0.1.27) |
 
 ## Implemented for macOS (compiles; runtime verification pending unless noted)
 
@@ -1070,4 +1070,7 @@ checkout of 8814026; the 9e8b3d3 packages are refused there. Those are kept in
   notarized (Accepted, id 6a2f9a98-0846-472b-abd5-3e76c28d9b5d), stapled, Gatekeeper "Notarized Developer ID"; 11 llama files kept.
   R2 `LlamaBoss_Beta_v0.1.36_macOS.dmg` re-downloaded and hash-matched; share `Releases/Mac/`
   (+ _SHA256.txt); notes `Releases/notes/0.1.36-mac.md`; log `dist/package-0.1.36.log`.
-- **Site 0.2.20**: preview only until Cesar approves it (repo llamaboss-website, branch web-look-themes).
+- **Site 0.2.20** live 2026-12-21 (repo llamaboss-website, main ce77d4f, tag site-v0.2.20): theme builder,
+  LlamaBoss Web demo, docs for 0.1.36, Mac 0.1.36 links and `mac_*`; Windows fields unchanged, catalog
+  7CEA378C…. check.py identical, link and catalog validators pass. Package
+  `Websites/LlamaBoss_Website_v0_2_20_mac_v0_1_36_20261221_223006.zip`, LATEST.json updated.
