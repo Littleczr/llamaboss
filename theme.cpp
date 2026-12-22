@@ -7,6 +7,9 @@
 #ifdef __WXMSW__
 #include <wx/msw/registry.h>
 #endif
+#ifdef __WXMAC__
+#include <CoreFoundation/CoreFoundation.h>
+#endif
 
 // ═══════════════════════════════════════════════════════════════════
 //  ThemeManager
@@ -107,6 +110,15 @@ std::string ThemeManager::DetectSystemTheme()
         key.QueryValue("AppsUseLightTheme", &value);
         return (value == 0) ? "dark" : "light";
     }
+#endif
+#ifdef __WXMAC__
+    // Set to "Dark" while the Mac is dark (also under Auto), absent when light.
+    // Read from the user's preferences: the app pins its own NSApp appearance.
+    CFPropertyListRef style = CFPreferencesCopyAppValue(
+        CFSTR("AppleInterfaceStyle"), kCFPreferencesCurrentApplication);
+    const bool dark = style != nullptr;
+    if (style) CFRelease(style);
+    return dark ? "dark" : "light";
 #endif
     return "dark";  // Fallback
 }
