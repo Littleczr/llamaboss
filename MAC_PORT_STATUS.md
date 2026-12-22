@@ -153,9 +153,9 @@ Intended divergences from Windows. Features that are simply not ported yet are l
 ```sh
 # one-time: unpack a llama.cpp macOS release (git-ignored)
 mkdir -p third_party/llama.cpp
-curl -L -o third_party/llama-b12974-bin-macos-arm64.tar.gz \
-  https://github.com/ggml-org/llama.cpp/releases/download/b12974/llama-b12974-bin-macos-arm64.tar.gz
-tar -xzf third_party/llama-b12974-bin-macos-arm64.tar.gz -C third_party/llama.cpp
+curl -L -o third_party/llama-b13580-bin-macos-arm64.tar.gz \
+  https://github.com/ggml-org/llama.cpp/releases/download/b13580/llama-b13580-bin-macos-arm64.tar.gz
+tar -xzf third_party/llama-b13580-bin-macos-arm64.tar.gz -C third_party/llama.cpp
 
 cmake -S . -B build_macos -G Ninja
 cmake --build build_macos

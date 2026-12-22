@@ -23,12 +23,20 @@ LIBS=($O/libapp.a $B/libllama_platform.a -L/opt/homebrew/lib $(wx-config-3.2 --l
       -framework Cocoa -framework Security -framework CoreFoundation -Wl,-rpath,/opt/homebrew/lib)
 build() { local n=$1; shift; "${CXX[@]}" -o $O/bin/$n "$@" "${LIBS[@]}" > $O/logs/$n.build.txt 2>&1; }
 
-for t in $R/*_tests.cpp; do
-    n=${t:t:r}
-    if ! build $n $t; then echo "BUILD FAIL $n"; continue; fi
+# Each target builds and runs on its own; four at a time.
+one() {
+    local n=${1:t:r} rc
+    if ! build $n $1; then echo "BUILD FAIL $n" > $O/logs/$n.sum; return; fi
     (cd $R && $O/bin/$n > $O/logs/$n.txt 2>&1 < /dev/null); rc=$?
-    printf '%-26s rc=%d  %s\n' $n $rc "$(tail -1 $O/logs/$n.txt)"
+    printf '%-26s rc=%d  %s\n' $n $rc "$(tail -1 $O/logs/$n.txt)" > $O/logs/$n.sum
+}
+rm -f $O/logs/*.sum(N)
+for t in $R/*_tests.cpp; do
+    while (( ${#jobstates} >= 4 )); do sleep 0.1; done
+    one $t &
 done
+wait
+cat $O/logs/*.sum
 if build LlamaBossTests $R/Tests/LlamaBossTests/*.cpp; then
     (cd $O/runner && $O/bin/LlamaBossTests --cases $R/Tests/LlamaBossTests/Cases \
         > $O/logs/LlamaBossTests.txt 2>&1 < /dev/null)
