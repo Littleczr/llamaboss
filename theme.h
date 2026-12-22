@@ -18,6 +18,11 @@ struct ThemeData
 {
     std::string name;   // "dark" or "light"
 
+    // Modern web look: centred reading column, one-line tool cards, rounded
+    // model button and composer.  Colours alone never switch it on; a theme
+    // opts in here (see lb_web_look.h).
+    bool webLook = false;
+
     // ── Window / layout backgrounds ──────────────────────────────
     wxColour bgMain;            // Main chat area background
     wxColour bgToolbar;         // Top bar background
@@ -51,6 +56,7 @@ struct ThemeData
 
     // ── Chat message colors ──────────────────────────────────────
     wxColour chatUser;          // User message text
+    wxColour userBubble;        // Optional: exact bubble fill; unset = tinted from chatUser
     wxColour chatAssistant;     // Assistant message text (Model A / single)
     wxColour chatAssistantB;    // Assistant message text (Model B in group chat)
     wxColour chatSystem;        // System message text (italic)
@@ -145,15 +151,14 @@ public:
     // Where a published palette doesn't have an obvious muted-text color,
     // the function lifts the comment color or picks a custom mid-tone so
     // UI labels remain readable on the surface.
-    static ThemeData GetAyuMirageTheme();         // ayu-theme/ayu-colors (mirage variant)
-    static ThemeData GetCobalt2Theme();           // Wes Bos Cobalt2
     static ThemeData GetDraculaTheme();           // draculatheme.com
     static ThemeData GetNordTheme();              // arcticicestudio/nord
     static ThemeData GetNordLightTheme();         // arcticicestudio/nord (bright Snow Storm variant)
-    static ThemeData GetOneDarkTheme();           // Atom One Dark-inspired
-    static ThemeData GetTokyoNightTheme();        // enkia/tokyo-night (storm variant)
-    static ThemeData GetRosePineMoonTheme();      // rosepinetheme.com (moon)
     static ThemeData GetRosePineDawnTheme();      // rosepinetheme.com (dawn)
+    static ThemeData GetLlamaBossTheme();         // Deep navy, mint and amber; modern web look
+    // The user's imported six-colour theme (theme_custom.h); Dark if none.
+    static ThemeData GetCustomTheme();
+    static ThemeData GetTokyoNightTheme();        // enkia/tokyo-night (storm variant)
     static ThemeData GetRetroHiFiTheme();        // Charcoal, cyan VFD, warm amber
 
     // Active theme management
@@ -163,9 +168,10 @@ public:
 
     // Convenience: get a theme by name. Recognized values:
     //   "dark", "light", "system",
-    //   "ayu-mirage", "cobalt2", "dracula",
-    //   "nord", "nord-light", "one-dark",
-    //   "tokyo-night", "rose-pine-moon", "rose-pine-dawn", "retro-hi-fi".
+    //   "llamaboss", "dracula", "nord", "nord-light", "retro-hi-fi",
+    //   "rose-pine-dawn", "tokyo-night",
+    //   "custom" (the imported theme).
+    // Names of removed themes map to the nearest one still offered.
     // Unknown values fall back to the dark theme.
     static ThemeData GetThemeByName(const std::string& name);
 
@@ -185,6 +191,9 @@ public:
         std::string displayName;    // Shown in the dropdown, e.g. "Tokyo Night"
     };
     static const std::vector<ThemeChoice>& GetThemeChoices();
+
+    // Display name for messages; the custom slot answers with its own name.
+    static std::string DisplayNameFor(const std::string& internalName);
 
 private:
     ThemeData m_activeTheme;

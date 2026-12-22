@@ -26,6 +26,8 @@
 #include <functional>
 #include <utility>
 #include <vector>
+#include "lb_tool_card.h"
+#include "lb_web_look.h"
 
 #ifdef __WXMSW__
 // ── Pan-origin icon ─────────────────────────────────────────────
@@ -218,6 +220,95 @@ public:
         GetBuffer().Invalidate(wxRICHTEXT_ALL);
     }
 
+    // ── Web look (ThemeData::webLook) ───────────────────────────
+    // Centres the transcript in a column and lets groups of paragraphs be
+    // drawn as rounded cards.  columnPx == 0 is the classic full width.
+    void SetWebLook(int columnPx, const wxColour& surface, const wxColour& border) {
+        if (m_columnPx == columnPx && m_cardSurface == surface &&
+            m_cardBorder == border) return;
+        m_columnPx    = columnPx;
+        m_cardSurface = surface;
+        m_cardBorder  = border;
+        m_userLayoutWidth = -1;            // redo margins on the next layout
+        GetBuffer().Invalidate(wxRICHTEXT_ALL);
+        Refresh(false);
+    }
+    bool IsWebLook() const { return m_columnPx > 0; }
+
+    // Inserts a tool-card header at the insertion point (one position).
+    void WriteToolCardHeader(const LbToolCardHeader::Data& data) {
+        auto* header = new LbToolCardHeader(data);
+        if (m_contentWidth > 0) header->SetWidth(m_contentWidth);
+        GetBuffer().InsertObjectWithUndo(GetCaretPosition() + 1, header, this, 0);
+    }
+
+    LbToolCardHeader* ToolCardHeaderAt(long pos) {
+        return dynamic_cast<LbToolCardHeader*>(
+            GetBuffer().GetLeafObjectAtPosition(pos));
+    }
+
+    long NewCardId() { return ++m_userMessageSerial; }
+
+    // Makes the paragraphs covering [start, end] one card.  Safe to call
+    // again after the card's text changed.
+    void MarkCard(long id, long start, long end) {
+        if (end < start) return;
+        wxClientDC dc(this);
+        wxRichTextParagraph* previous = nullptr;
+        ForParagraphs(start, end, [&](wxRichTextParagraph* p) {
+            p->GetProperties().SetProperty("lb_card", id);
+            const bool header = IsCardHeader(p);
+            const int inset = header ? 0 : FromDIP(16);
+            auto& attr = p->GetAttributes();
+            attr.SetLeftIndent(p->ConvertPixelsToTenthsMM(dc, inset), 0);
+            attr.SetRightIndent(p->ConvertPixelsToTenthsMM(dc, inset));
+            const bool firstBody = !header && (!previous || IsCardHeader(previous));
+            attr.SetParagraphSpacingBefore(
+                firstBody ? p->ConvertPixelsToTenthsMM(dc, FromDIP(11)) : 0);
+            attr.SetParagraphSpacingAfter(0);
+            previous = p;
+        });
+        if (previous && !IsCardHeader(previous))
+            previous->GetAttributes().SetParagraphSpacingAfter(
+                previous->ConvertPixelsToTenthsMM(dc, FromDIP(12)));
+        GetBuffer().Invalidate(wxRichTextRange(start, end));
+    }
+
+    // wxRichTextCtrl hands paragraph formatting on when text is inserted or
+    // removed at a paragraph start.  These two keep whatever followed a card
+    // body unchanged across an open/close.
+    struct ParagraphMark {
+        bool ok = false;
+        wxRichTextProperties properties;
+        wxRichTextAttr attributes;
+    };
+    ParagraphMark SaveParagraphMark(long pos) {
+        ParagraphMark mark;
+        if (auto* p = GetBuffer().GetParagraphAtPosition(pos)) {
+            mark.ok = true;
+            mark.properties = p->GetProperties();
+            mark.attributes = p->GetAttributes();
+        }
+        return mark;
+    }
+    void RestoreParagraphMark(long pos, const ParagraphMark& mark) {
+        if (!mark.ok) return;
+        if (auto* p = GetBuffer().GetParagraphAtPosition(pos)) {
+            p->GetProperties() = mark.properties;
+            p->GetAttributes() = mark.attributes;
+            GetBuffer().Invalidate(p->GetRange());
+        }
+    }
+
+    // Card whose header row is under a client-area point; 0 if none.
+    long CardHeaderAt(const wxPoint& client) const {
+        if (!IsWebLook()) return 0;
+        const wxPoint p = GetLogicalPoint(client);
+        for (const auto& b : m_userBubbleBounds)
+            if (b.header.Contains(p)) return b.card;
+        return 0;
+    }
+
     // Live transcript writes are one transaction. Nested renderer/thinking
     // updates share the outer snapshot; replay's existing freeze owns itself.
     void BeginTranscriptUpdate(bool follow) {
@@ -273,10 +364,29 @@ protected:
                         const wxRect& parentRect, int flags) override {
         if (m_userLayoutWidth != rect.width) {
             m_userLayoutWidth = rect.width;
+            // Centred column: the side margins absorb the extra width.
+            if (m_baseMargin < 0) {
+                m_baseMargin = buffer.GetLeftMargin();
+                m_baseTopMargin = buffer.GetTopMargin();
+            }
+            // Centre in the visible clip: a native scrollbar may hang outside
+            // it, and the composer centres on the same width.
+            const int visible = GetParent()
+                ? std::min(rect.width, GetParent()->GetClientSize().x) : rect.width;
+            const int side = m_columnPx > 0
+                ? LbWebLook::SideMargin(visible, m_columnPx, FromDIP(12))
+                : m_baseMargin;
+            const int right = m_columnPx > 0 ? side + rect.width - visible : side;
+            buffer.SetMargins(side, right,
+                m_columnPx > 0 ? FromDIP(20) : m_baseTopMargin,
+                buffer.GetBottomMargin());
+            m_contentWidth = std::max(1, rect.width - side - right);
             const int padding = FromDIP(14);
             const int available = std::max(1, rect.width - buffer.GetLeftMargin() - buffer.GetRightMargin());
             for (auto node = buffer.GetChildren().GetFirst(); node; node = node->GetNext()) {
                 auto* paragraph = dynamic_cast<wxRichTextParagraph*>(node->GetData());
+                if (paragraph && paragraph->GetProperties().HasProperty("lb_card"))
+                    if (auto* header = HeaderOf(paragraph)) header->SetWidth(m_contentWidth);
                 if (!paragraph || !paragraph->GetProperties().HasProperty("lb_user_group")) continue;
                 auto& properties = paragraph->GetProperties();
                 auto& attr = paragraph->GetAttributes();
@@ -285,7 +395,7 @@ protected:
                 // of the transcript width. On narrow windows use more room.
                 const int cap = std::max(1, available < FromDIP(420)
                     ? available * 94 / 100 : available * 78 / 100);
-                const int width = std::min(cap, std::max(FromDIP(180), natural + padding * 2));
+                const int width = std::min(cap, std::max(IsWebLook() ? 0 : FromDIP(180), natural + padding * 2));
                 const int left = available - width;
                 const int inset = std::min(padding, width / 4);
                 attr.SetLeftIndent(paragraph->ConvertPixelsToTenthsMM(dc, left + inset), 0);
@@ -325,13 +435,25 @@ protected:
             [](const UserBubbleBounds& bubble, int top) {
                 return bubble.prefixBottom < top;
             });
-        dc.SetPen(*wxTRANSPARENT_PEN);
-        dc.SetBrush(wxBrush(m_userBubble));
         const int radius = FromDIP(12);
         for (auto it = first; it != m_userBubbleBounds.end(); ++it) {
             if (it->rect.GetTop() > visible.GetBottom()) break;
-            if (it->rect.Intersects(visible))
+            if (!it->rect.Intersects(visible)) continue;
+            if (it->card != 0) {
+                LbWebLook::DrawRound(dc, it->rect, FromDIP(10), m_cardSurface, m_cardBorder);
+                if (!it->header.IsEmpty() && it->rect.height > it->header.height) {
+                    dc.SetPen(wxPen(m_cardBorder));
+                    dc.DrawLine(it->rect.x + 1, it->header.GetBottom(),
+                                it->rect.GetRight(), it->header.GetBottom());
+                }
+            }
+            else if (IsWebLook())
+                LbWebLook::DrawRound(dc, it->rect, FromDIP(14), m_userBubble);
+            else {
+                dc.SetPen(*wxTRANSPARENT_PEN);
+                dc.SetBrush(wxBrush(m_userBubble));
                 dc.DrawRoundedRectangle(it->rect, radius);
+            }
         }
     }
 
@@ -339,6 +461,8 @@ private:
     struct UserBubbleBounds {
         wxRect rect;       // Same scaled document coordinates as painting.
         int prefixBottom; // Maximum bottom among this and preceding cards.
+        long card = 0;    // Web look: card id; 0 for a user bubble.
+        wxRect header;    // Web look: a tool card's clickable header row.
     };
     std::vector<UserBubbleBounds> m_userBubbleBounds;
 
@@ -346,20 +470,38 @@ private:
         m_userBubbleBounds.clear(); // Also removes cards after clear/replay.
         long group = 0;
         wxRect card;
+        bool isCard = false;
+        wxRect header;
         auto cacheCard = [&]() {
             if (group == 0 || card.IsEmpty()) return;
             const wxRect scaled = GetScaledRect(card);
             if (!scaled.IsEmpty())
-                m_userBubbleBounds.push_back({scaled, scaled.GetBottom()});
+                m_userBubbleBounds.push_back({scaled, scaled.GetBottom(),
+                    isCard ? group : 0,
+                    header.IsEmpty() ? wxRect() : GetScaledRect(header)});
         };
         for (auto node = buffer.GetChildren().GetFirst(); node; node = node->GetNext()) {
             auto* paragraph = dynamic_cast<wxRichTextParagraph*>(node->GetData());
-            const long next = paragraph && paragraph->GetProperties().HasProperty("lb_user_group")
+            // User groups and card ids come from one serial, never equal.
+            const bool inCard = paragraph && paragraph->GetProperties().HasProperty("lb_card");
+            const long next = inCard ? paragraph->GetProperties().GetPropertyLong("lb_card")
+                : paragraph && paragraph->GetProperties().HasProperty("lb_user_group")
                 ? paragraph->GetProperties().GetPropertyLong("lb_user_group") : 0;
-            if (next != group) { cacheCard(); group = next; card = wxRect(); }
+            if (next != group) {
+                cacheCard();
+                group = next; card = wxRect(); header = wxRect(); isCard = inCard;
+            }
             if (group == 0 || !paragraph) continue;
             const auto& properties = paragraph->GetProperties();
             wxRect part = paragraph->GetRect();
+            if (inCard) {
+                part.x = buffer.GetLeftMargin();
+                part.width = m_contentWidth;
+                if (IsCardHeader(paragraph)) header = part;
+                if (card.IsEmpty()) card = part;
+                else card.Union(part);
+                continue;
+            }
             part.x += static_cast<int>(properties.GetPropertyLong("lb_user_left"));
             part.width = static_cast<int>(properties.GetPropertyLong("lb_user_width"));
             if (card.IsEmpty()) card = part;
@@ -446,6 +588,38 @@ protected:
     }
 
 private:
+    // The header object of a card's first paragraph, or null.  An insert can
+    // leave an empty text fragment beside it, so look at two children.
+    static LbToolCardHeader* HeaderOf(const wxRichTextParagraph* p) {
+        int seen = 0;
+        for (auto c = p->GetChildren().GetFirst(); c && seen < 2; c = c->GetNext(), ++seen)
+            if (auto* h = dynamic_cast<LbToolCardHeader*>(c->GetData())) return h;
+        return nullptr;
+    }
+    static bool IsCardHeader(const wxRichTextParagraph* p) { return HeaderOf(p) != nullptr; }
+
+    template <typename Fn>
+    void ForParagraphs(long start, long end, Fn fn) {
+        // Cards are written at the transcript tail; walk back from there so
+        // a long conversation is not scanned for every new card.
+        auto node = GetBuffer().GetChildren().GetLast();
+        while (node && node->GetPrevious() &&
+               node->GetData()->GetRange().GetStart() > start)
+            node = node->GetPrevious();
+        for (; node; node = node->GetNext()) {
+            auto* p = dynamic_cast<wxRichTextParagraph*>(node->GetData());
+            if (!p) continue;
+            if (p->GetRange().GetEnd() < start) continue;
+            if (p->GetRange().GetStart() > end) break;
+            fn(p);
+        }
+    }
+
+    int m_columnPx = 0;          // 0 = classic full-width transcript
+    int m_contentWidth = 0;      // text width at the last layout
+    int m_baseMargin = -1;       // the control's own margins, for classic
+    int m_baseTopMargin = 0;
+    wxColour m_cardSurface, m_cardBorder;
     int m_userLayoutWidth = -1;
     long m_userMessageSerial = 0;
     wxColour m_userBubble{65, 80, 99};

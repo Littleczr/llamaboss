@@ -71,6 +71,8 @@
 #include "chat_input_ctrl.h"
 #include "chat_display_ctrl.h"
 #include "ui_builder.h"
+#include "lb_web_look.h"
+#include "lb_bongo_llama.h"
 #include "lb_icons.h"
 #include "lb_hover_tile.h"
 #include "lb_scroll_rail.h"
@@ -92,7 +94,7 @@
 #include "chat_folders.h"
 
 // ─── Application version ─────────────────────────────────────
-static const char* LLAMABOSS_VERSION = "0.1.35";
+static const char* LLAMABOSS_VERSION = "0.1.36";
 
 // Native menu command ids. Keep above wxID_HIGHEST to avoid collisions
 // with stock wxWidgets commands.
@@ -633,6 +635,7 @@ private:
         _settingsButton = tb.settingsButton;
         _aboutButton    = tb.aboutButton;
         _topSeparator   = tb.topSeparator;
+        m_topBar        = tb;
 
         // ─── PROJECT STATUS STRIP ────────────────────────────────────
         // Single-line strip showing the active project for the current
@@ -648,6 +651,11 @@ private:
         stripCallbacks.onEjectRequested = [this]() { OnStripEject(); };
         m_projectStrip = std::make_unique<ProjectStatusStrip>(
             this, m_appState->GetTheme(), stripCallbacks);
+        // The web look moves this panel into the composer; remember its slot.
+        m_composer.strip          = m_projectStrip->GetPanel();
+        m_composer.stripHome      = this;
+        m_composer.stripHomeSizer = mainSizer;
+        m_composer.stripHomeIndex = mainSizer->GetItemCount();
         mainSizer->Add(m_projectStrip->GetPanel(), 0, wxEXPAND);
 
         // ─── CONTENT AREA (sidebar + chat) ────────────────────────────
@@ -848,7 +856,21 @@ private:
             _inputSizer->Insert(foundAttachButton ? attachIdx + 1 : children.size(),
                                 agentCol, 0,
                                 wxALIGN_BOTTOM | wxLEFT, 4);
+            m_composer.ia          = ia;
+            m_composer.agentButton = _agentToggleButton;
+            m_composer.agentCol    = agentCol;
         }
+        // Typing llama (optional): a row of its own at the top of the composer.
+        m_llama = new BongoLlama(_inputContainer, m_appState->GetTheme());
+        m_llama->Show(m_appState->GetTypingLlamaOn());
+        m_composer.mascot = m_llama;
+        m_composer.ia.outerSizer->Insert(0, m_llama, 0, wxEXPAND);
+
+        UIBuilder::ApplyComposerLook(m_composer, m_appState->GetTheme());
+        _inputContainer->Bind(wxEVT_SIZE, [this](wxSizeEvent& e) {
+            e.Skip();
+            CentreWebColumn();
+        });
 
         _rightPanel->SetSizer(rightSizer);
         _contentSizer->Add(_rightPanel, 1, wxEXPAND);
@@ -872,6 +894,7 @@ private:
         wxFont codeFont = m_appState->CreateMonospaceFont(m_appState->GetFontSize());
         _chatDisplayCtrl->SetFont(codeFont);
         _userInputCtrl->SetFont(codeFont);
+        CentreWebColumn();
 
         m_chatDisplay = std::make_unique<ChatDisplay>(_chatDisplayCtrl);
         // ![label](path) lines in replies display the image.  Paths resolve
@@ -891,6 +914,7 @@ private:
         // plus whatever the command last printed (wxEVT_CMD_OUTPUT).
         m_chatDisplay->SetPendingToolCallbacks(
             [this](const ToolBlock& block) {
+                if (m_llama) m_llama->SetToolRunning(true);
                 if (!m_activityStrip) return;
                 ++m_activityRevision;
                 if (block.pendingWaitTotalSec > 0) {
@@ -906,6 +930,7 @@ private:
                 }
             },
             [this]() {
+                if (m_llama) m_llama->SetToolRunning(false);
                 ++m_activityRevision;
                 if (m_activityStrip) m_activityStrip->End();
             });
@@ -1670,6 +1695,9 @@ private:
     wxPanel*       _toolbarPanel;
     wxStaticText*  _titleLabel;
     wxPanel*       _modelPill;
+    UIBuilder::TopBarWidgets m_topBar{};
+    UIBuilder::Composer      m_composer;
+    BongoLlama*              m_llama = nullptr;
     wxPanel*       _topSeparator;
 
     wxPanel*       _rightPanel;
@@ -1860,8 +1888,7 @@ private:
     void SetPendingSendUi(bool queued)
     {
         if (!_sendButton) return;
-        _sendButton->SetLabel(queued ? "Queued" : "Send");
-        _sendButton->Enable(!queued);
+        UIBuilder::SetSendQueued(m_composer, queued);
         if (auto* parent = _sendButton->GetParent()) parent->Layout();
     }
 
@@ -2333,6 +2360,21 @@ private:
         LbHoverTile::BindGlyph(button, glyph);
     }
 
+    // Web look: keep the composer card and the activity line in the same
+    // centred column as the transcript.  Does nothing in the classic layout.
+    void CentreWebColumn()
+    {
+        if (!_chatDisplayCtrl || !m_activityStrip || !_rightPanel->GetSizer()) return;
+        const int side = UIBuilder::CentreComposer(m_composer,
+            LbWebLook::ColumnWidth(_chatDisplayCtrl, _chatDisplayCtrl->GetFont()));
+        const int border = side < 0 ? 8 : side;
+        wxSizerItem* item = _rightPanel->GetSizer()->GetItem(m_activityStrip->GetPanel());
+        if (item && item->GetBorder() != border) {
+            item->SetBorder(border);
+            if (m_activityStrip->GetPanel()->IsShown()) _rightPanel->Layout();
+        }
+    }
+
     void ApplyThemeToUI()
     {
         const ThemeData& t = m_appState->GetTheme();
@@ -2344,7 +2386,7 @@ private:
         _sidebarToggle->SetBackgroundColour(t.bgToolbar);
         _sidebarToggle->SetForegroundColour(t.textMuted);
         _titleLabel->SetForegroundColour(t.textPrimary);
-        _modelPill->SetBackgroundColour(t.bgToolbar);
+        UIBuilder::ApplyTopBarLook(m_topBar, t);
         _modelLabel->SetForegroundColour(t.textPrimary);
         if (_thinkingChip) {
             _thinkingChip->SetForegroundColour(t.textMuted);
@@ -2382,7 +2424,6 @@ private:
         _attachChipBar->SetBackgroundColour(t.bgInputField);
         RebuildAttachmentChips();
 
-        _inputContainer->SetBackgroundColour(t.bgInputArea);
         _inputSeparator->SetBackgroundColour(t.borderSubtle);
         LbIcons::ApplyFlatButton(_attachButton, LbIcons::Id::Attach,
                                  t, t.bgInputArea);
@@ -2390,10 +2431,11 @@ private:
         _userInputCtrl->SetBackgroundColour(t.bgInputField);
         _userInputCtrl->SetForegroundColour(t.textPrimary);
         if (m_inputRail) m_inputRail->ApplyTheme();  // also recolours the clip
-        _sendButton->SetBackgroundColour(t.accentButton);
-        _sendButton->SetForegroundColour(t.accentButtonText);
-        _stopButton->SetBackgroundColour(t.stopButton);
-        _stopButton->SetForegroundColour(t.stopButtonText);
+        // Send / Stop colours, the card, and where the controls sit.
+        if (m_llama) m_llama->ApplyTheme(t);
+        UIBuilder::ApplyComposerLook(m_composer, t);
+        CentreWebColumn();
+        Layout();
 
         if (m_chatDisplay) m_chatDisplay->ApplyTheme(t);
         if (m_sidebar && m_sidebar->IsVisible())
@@ -2563,14 +2605,14 @@ private:
             m_chatDisplay->SetToolBlockInteractionEnabled(!streaming);
         }
 
-        _sendButton->Show(!streaming);
-        _stopButton->Show(streaming);
+        UIBuilder::SetComposerStop(m_composer, streaming);
+        if (m_llama) m_llama->SetBusy(streaming);
         _userInputCtrl->Enable(!streaming);
         _attachButton->Enable(!streaming);
         _agentToggleButton->Enable(!streaming);
         _settingsButton->Enable(!streaming);
         _newChatButton->Enable(!streaming);
-        _inputSizer->Layout();
+        LayoutInputAreaOnly();
 
         if (!streaming) {
             m_chatState = ChatState::Idle;
@@ -2591,8 +2633,8 @@ private:
             // chat turn is paused, but the input must stay enabled
             // so the user can type /approve or /deny.  Keep Stop
             // visible so pressing it cancels the pending approval.
-            _sendButton->Show(false);
-            _stopButton->Show(true);
+            UIBuilder::SetComposerStop(m_composer, true);
+            if (m_llama) m_llama->SetBusy(false);   // waiting for you now
             _userInputCtrl->Enable(true);
             _attachButton->Enable(false);
             _agentToggleButton->Enable(false);
@@ -2600,8 +2642,8 @@ private:
             _newChatButton->Enable(false);
             m_chatState = ChatState::AwaitingApproval;
         } else {
-            _sendButton->Show(true);
-            _stopButton->Show(false);
+            UIBuilder::SetComposerStop(m_composer, false);
+            if (m_llama) m_llama->SetBusy(false);
             _userInputCtrl->Enable(true);
             _attachButton->Enable(true);
             _agentToggleButton->Enable(true);
@@ -2609,7 +2651,7 @@ private:
             _newChatButton->Enable(true);
             m_chatState = ChatState::Idle;
         }
-        _inputSizer->Layout();
+        LayoutInputAreaOnly();
         _userInputCtrl->SetFocus();
     }
 
@@ -2955,6 +2997,7 @@ private:
         if (m_skillDraftController && m_skillDraftController->AnyHiddenTurnInFlight()) return;
 
         m_chatHistory->AppendToLastAssistantMessage(delta);
+        if (m_llama) m_llama->Tap();
 
         if (m_agentController->IsActive()) {
             m_agentToolStreamDetector.Feed(delta);
@@ -5165,9 +5208,17 @@ private:
                            m_appState->GetSecretsStore(),
                            m_appState->GetEndpointStore());
 
+        dlg.SetTypingLlama(m_appState->GetTypingLlamaOn());
         const int dialogResult = LbShowModalWithScrim(*this, dlg);
 
         if (dialogResult != wxID_OK) return;
+
+        m_appState->SetTypingLlamaOn(dlg.GetTypingLlama());
+        if (m_llama && m_llama->IsShown() != dlg.GetTypingLlama()) {
+            m_llama->Show(dlg.GetTypingLlama());
+            m_llama->SetBusy(false);
+            LayoutInputAreaOnly();
+        }
 
         const std::string connectionModelToUse = dlg.GetConnectionModelToUse();
         bool folderChanged             = dlg.WasModelsFolderChanged();
@@ -5349,6 +5400,8 @@ private:
             _chatDisplayCtrl->SetFont(codeFont);
             _userInputCtrl->SetFont(codeFont);
             m_chatDisplay->SetFont(codeFont);
+            m_chatDisplay->ApplyTheme(m_appState->GetTheme());  // column width follows the font
+            CentreWebColumn();
         }
 
         // ── Theme change — recolor the whole UI ──────────────────────
@@ -5398,7 +5451,7 @@ private:
                     "Theme and font size updated.");
             } else if (themeChanged) {
                 m_chatDisplay->DisplaySystemMessage(
-                    "Theme changed to " + m_appState->GetThemeName() + ".");
+                    "Theme changed to " + ThemeManager::DisplayNameFor(m_appState->GetThemeName()) + ".");
             } else if (fontSizeChanged) {
                 m_chatDisplay->DisplaySystemMessage(
                     "Font size set to " +

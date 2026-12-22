@@ -303,6 +303,9 @@
     <ClInclude Include="theme.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="theme_custom.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="model_manager.h">
       <Filter>Header Files</Filter>
     </ClInclude>
@@ -580,6 +583,15 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="lb_scroll_rail.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="lb_bongo_llama.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="lb_tool_card.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="lb_web_look.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <None Include="assets\icons\LlamaBoss_Cogwheel.svg">

@@ -304,6 +304,7 @@
     <ClInclude Include="resource.h" />
     <ClInclude Include="settings.h" />
     <ClInclude Include="theme.h" />
+    <ClInclude Include="theme_custom.h" />
     <ClInclude Include="model_manager.h" />
     <ClInclude Include="server_manager.h" />
     <ClInclude Include="gguf_metadata.h" />
@@ -317,6 +318,9 @@
     <ClInclude Include="lb_icons.h" />
     <ClInclude Include="lb_hover_tile.h" />
     <ClInclude Include="lb_scroll_rail.h" />
+    <ClInclude Include="lb_bongo_llama.h" />
+    <ClInclude Include="lb_tool_card.h" />
+    <ClInclude Include="lb_web_look.h" />
     <ClInclude Include="model_switcher.h" />
     <ClInclude Include="model_downloader.h" />
     <ClInclude Include="conversation_controller.h" />

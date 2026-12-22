@@ -563,6 +563,23 @@ ChatDisplay::ChatDisplay(wxRichTextCtrl* displayCtrl)
             }
         };
 
+        // Web look: the whole header row of a tool card toggles it.  Press
+        // and release must land on the same card, so ending a text
+        // selection on a card does not open it.
+        if (m_webLook) {
+            const int card = HitTestCardHeader(event.GetPosition());
+            const long pressed = m_pressedCard;
+            m_pressedCard = 0;
+            if (card >= 0 && m_toolBlocks[card].cardId == pressed) {
+                releaseDisplayCapture();
+                if (m_toolBlockInteractionEnabled)
+                    HandleToolBlockAffordanceClick(static_cast<size_t>(card));
+                else
+                    wxBell();
+                return;
+            }
+        }
+
         long pos = 0;
         auto hit = m_displayCtrl->HitTest(event.GetPosition(), &pos);
         if (hit == wxTE_HT_ON_TEXT || hit == wxTE_HT_BEFORE) {
@@ -649,6 +666,12 @@ ChatDisplay::ChatDisplay(wxRichTextCtrl* displayCtrl)
         event.Skip();
     });
 
+    m_displayCtrl->Bind(wxEVT_LEFT_DOWN, [this](wxMouseEvent& event) {
+        const int card = HitTestCardHeader(event.GetPosition());
+        m_pressedCard = card >= 0 ? m_toolBlocks[card].cardId : 0;
+        event.Skip();
+    });
+
     // ── Code block copy: hand cursor on hover ─────────────────────
     // wxEVT_MOTION fires on every pixel of cursor movement, but a single
     // character cell spans many pixels.  Cache the last resolved
@@ -682,6 +705,15 @@ ChatDisplay::ChatDisplay(wxRichTextCtrl* displayCtrl)
                 lastPos      = -1L;
                 lastOverLink = false;
                 event.Skip();
+                return;
+            }
+
+            if (m_webLook && m_toolBlockInteractionEnabled &&
+                !event.LeftIsDown() &&
+                HitTestCardHeader(event.GetPosition()) >= 0) {
+                m_displayCtrl->SetCursor(wxCursor(wxCURSOR_HAND));
+                lastPos      = -2L;   // re-evaluate as soon as it leaves
+                lastOverLink = true;
                 return;
             }
 
@@ -961,6 +993,11 @@ void ChatDisplay::PresentFile(const PresentedFile& file)
     if (canSaveAs)     actions.push_back({"[Save As...]", FileAction::SaveAs});
     if (canOpenFolder) actions.push_back({"[Open Folder]", FileAction::OpenFolder});
 
+    if (m_webLook) {
+        WriteWebFileCard(title, meta, local, actions);
+        return;
+    }
+
     std::string contentLine = title;
     if (!meta.empty()) contentLine += "  •  " + meta;
 
@@ -1220,6 +1257,7 @@ void ChatDisplay::ShiftOtherRegions(const ToolBlockRegion* skip,
         if (tb.affordanceEnd   >= pivot) tb.affordanceEnd   += delta;
         if (tb.chevronStart    >= pivot) tb.chevronStart    += delta;
         if (tb.chevronEnd      >= pivot) tb.chevronEnd      += delta;
+        if (tb.cardStart       >= pivot) tb.cardStart       += delta;
     }
     // Approval row: at most one is live at any time, but its position
     // shifts the same way file chips do.  When [show details] above
@@ -1230,6 +1268,7 @@ void ChatDisplay::ShiftOtherRegions(const ToolBlockRegion* skip,
     }
     if (m_approvalRowStart >= pivot) m_approvalRowStart += delta;
     if (m_approvalRowEnd   >= pivot) m_approvalRowEnd   += delta;
+    if (m_approvalCardStart >= pivot) m_approvalCardStart += delta;
 
     // Code-block [Copy] affordances are tracked by MarkdownRenderer but
     // live in the SAME document, so they shift identically.  Omitting
@@ -1324,6 +1363,11 @@ void ChatDisplay::HandleToolBlockAffordanceClick(size_t idx)
     // would otherwise re-pin the bottom on every unfrozen relayout and push
     // the clicked card away), then let the landing position decide follow.
     m_followStream = false;
+
+    if (r.cardId != 0) {
+        ToggleWebCard(r);
+        return;
+    }
 
     if (r.expanded) {
         // ── Collapse ──
@@ -1440,7 +1484,17 @@ void ChatDisplay::ClearApprovalButtons()
     // One frozen transaction: the shrink and the bottom re-pin land in the
     // same paint instead of the tail sliding down for a frame.
     TranscriptUpdateGuard update(m_displayCtrl, m_followStream, !IsReplayBatchActive());
+    auto* transcript = dynamic_cast<ChatDisplayCtrl*>(m_displayCtrl);
+    ChatDisplayCtrl::ParagraphMark following;
+    if (m_webLook && transcript) following = transcript->SaveParagraphMark(rowEnd);
     m_displayCtrl->Remove(rowStart, rowEnd);
+    if (m_webLook && transcript) {
+        transcript->RestoreParagraphMark(rowStart, following);
+        // Regroup what is left, so its last line gets the bottom padding.
+        if (m_approvalCardStart >= 0)
+            transcript->MarkCard(m_approvalCardId, m_approvalCardStart, rowStart - 1);
+        m_approvalCardStart = -1;
+    }
 
     // Approval rows live at the chat tail when visible, so in practice
     // nothing follows them and ShiftOtherRegions is a no-op.  Calling
@@ -1456,13 +1510,14 @@ void ChatDisplay::DisplayUserMessage(const std::string& text,
     if (!IsReplayBatchActive()) m_followStream = true;
     TranscriptUpdateGuard update(m_displayCtrl, true, !IsReplayBatchActive());
     ClearThinkingIndicator();  // defensive: shouldn't happen mid-stream, but kill dots if so
+    m_lastHeaderName.clear();
     SetInsertionPointToEnd();
     const long userStart = m_displayCtrl->GetInsertionPoint();
     wxClientDC measure(m_displayCtrl);
     measure.SetFont(m_displayCtrl->GetFont());
     wxCoord naturalWidth = 0, naturalHeight = 0;
     measure.GetMultiLineTextExtent(wxString::FromUTF8(text), &naturalWidth, &naturalHeight);
-    naturalWidth = std::max(naturalWidth, m_displayCtrl->FromDIP(120));
+    if (!m_webLook) naturalWidth = std::max(naturalWidth, m_displayCtrl->FromDIP(120));
 
     wxRichTextAttr prefixAttr;
     prefixAttr.SetTextColour(m_userColor);
@@ -1481,7 +1536,7 @@ void ChatDisplay::DisplayUserMessage(const std::string& text,
         m_displayCtrl->WriteText(wxString::FromUTF8(label));
         naturalWidth = std::max(naturalWidth, measure.GetTextExtent(wxString::FromUTF8(label)).x);
     }
-    else {
+    else if (!m_webLook) {   // in the web look the bubble says it
         m_displayCtrl->WriteText("YOU\n");
     }
     m_displayCtrl->EndStyle();
@@ -1756,6 +1811,7 @@ void ChatDisplay::DisplaySystemMessage(const std::string& text)
     ClearThinkingIndicator();
     ClearPendingToolProgress();
     SetInsertionPointToEnd();
+    m_lastHeaderName.clear();
 
     wxRichTextAttr attr;
     attr.SetTextColour(m_systemColor);
@@ -1908,6 +1964,16 @@ void ChatDisplay::DisplayToolBlock(const ToolBlock& block, bool startExpanded)
     // successes start collapsed.
     bool expanded = hasDetails && (startExpanded || IsToolBlockFailure(block));
 
+    if (m_webLook) {
+        WriteWebToolCard(block, detailBody, hasDetails, expanded);
+        if (block.isPending)
+            StartPendingToolProgress(block, toolBlockStartPos,
+                                     m_displayCtrl->GetInsertionPoint());
+        EnsureVisibleAtEndIfFollowing();
+        HideRichTextCaret(m_displayCtrl);
+        return;
+    }
+
     long commandChevronStart = -1;
     long commandChevronEnd   = -1;
 
@@ -2032,66 +2098,7 @@ void ChatDisplay::DisplayToolBlock(const ToolBlock& block, bool startExpanded)
     // The trailing \n is captured INSIDE m_approvalRowEnd so
     // ClearApprovalButtons removes the entire visual line in one
     // Remove() call.
-    if (block.requiresApproval) {
-        // Defensive: if a previous approval card is somehow still
-        // tracked (shouldn't happen — both the frame's typed fallback
-        // and HandleApprovalButtonClick wipe it on resolution), clear
-        // its visible row before writing the new one.
-        ClearApprovalButtons();
-
-        long rowStart = m_displayCtrl->GetInsertionPoint();
-
-        wxRichTextAttr btnAttr = MakeMonoAttr(m_fileChipColor, baseSize,
-                                              wxFONTSTYLE_ITALIC);
-
-        m_displayCtrl->BeginStyle(btnAttr);
-
-        long onceStart = -1;
-        long onceEnd = -1;
-        long alwaysStart = m_displayCtrl->GetInsertionPoint();
-
-        if (block.approvalPresentation ==
-            ToolApprovalPresentation::WriteRootGrant) {
-            m_displayCtrl->WriteText("[ Grant Folder for Chat ]");
-        } else {
-            onceStart = m_displayCtrl->GetInsertionPoint();
-            m_displayCtrl->WriteText("[ Allow Once ]");
-            onceEnd = m_displayCtrl->GetInsertionPoint();
-
-            m_displayCtrl->WriteText("   ");
-            alwaysStart = m_displayCtrl->GetInsertionPoint();
-            m_displayCtrl->WriteText("[ Allow Always ]");
-        }
-        long alwaysEnd = m_displayCtrl->GetInsertionPoint();
-
-        m_displayCtrl->WriteText("   ");
-
-        long denyStart = m_displayCtrl->GetInsertionPoint();
-        m_displayCtrl->WriteText(
-            block.approvalPresentation ==
-                    ToolApprovalPresentation::WriteRootGrant
-                ? "[ Cancel ]"
-                : "[ Deny ]");
-        long denyEnd = m_displayCtrl->GetInsertionPoint();
-
-        m_displayCtrl->EndStyle();
-        m_displayCtrl->WriteText("\n");
-
-        long rowEnd = m_displayCtrl->GetInsertionPoint();
-
-        ApprovalButtonRegion always { alwaysStart, alwaysEnd, ApprovalChoice::Always };
-        ApprovalButtonRegion deny   { denyStart,   denyEnd,   ApprovalChoice::Deny   };
-        if (onceStart >= 0) {
-            ApprovalButtonRegion once {
-                onceStart, onceEnd, ApprovalChoice::Once
-            };
-            m_approvalButtons.push_back(once);
-        }
-        m_approvalButtons.push_back(always);
-        m_approvalButtons.push_back(deny);
-        m_approvalRowStart = rowStart;
-        m_approvalRowEnd   = rowEnd;
-    }
+    if (block.requiresApproval) WriteApprovalRow(block);
 
     // Trailing blank line for separation.
     m_displayCtrl->WriteText("\n");
@@ -2103,6 +2110,315 @@ void ChatDisplay::DisplayToolBlock(const ToolBlock& block, bool startExpanded)
 
     EnsureVisibleAtEndIfFollowing();
     HideRichTextCaret(m_displayCtrl);
+}
+
+void ChatDisplay::WriteApprovalRow(const ToolBlock& block)
+{
+    const int baseSize = ResolveBaseFontSize(m_displayCtrl);
+
+    // Defensive: if a previous approval card is somehow still
+    // tracked (shouldn't happen — both the frame's typed fallback
+    // and HandleApprovalButtonClick wipe it on resolution), clear
+    // its visible row before writing the new one.
+    ClearApprovalButtons();
+
+    long rowStart = m_displayCtrl->GetInsertionPoint();
+    if (m_webLook) WriteCardGap();   // space between the command and the choices
+
+    wxRichTextAttr btnAttr = MakeMonoAttr(m_fileChipColor, baseSize,
+                                          wxFONTSTYLE_ITALIC);
+
+    m_displayCtrl->BeginStyle(btnAttr);
+
+    long onceStart = -1;
+    long onceEnd = -1;
+    long alwaysStart = m_displayCtrl->GetInsertionPoint();
+
+    if (block.approvalPresentation ==
+        ToolApprovalPresentation::WriteRootGrant) {
+        m_displayCtrl->WriteText("[ Grant Folder for Chat ]");
+    } else {
+        onceStart = m_displayCtrl->GetInsertionPoint();
+        m_displayCtrl->WriteText("[ Allow Once ]");
+        onceEnd = m_displayCtrl->GetInsertionPoint();
+
+        m_displayCtrl->WriteText("   ");
+        alwaysStart = m_displayCtrl->GetInsertionPoint();
+        m_displayCtrl->WriteText("[ Allow Always ]");
+    }
+    long alwaysEnd = m_displayCtrl->GetInsertionPoint();
+
+    m_displayCtrl->WriteText("   ");
+
+    long denyStart = m_displayCtrl->GetInsertionPoint();
+    m_displayCtrl->WriteText(
+        block.approvalPresentation ==
+                ToolApprovalPresentation::WriteRootGrant
+            ? "[ Cancel ]"
+            : "[ Deny ]");
+    long denyEnd = m_displayCtrl->GetInsertionPoint();
+
+    m_displayCtrl->EndStyle();
+    m_displayCtrl->WriteText("\n");
+
+    long rowEnd = m_displayCtrl->GetInsertionPoint();
+
+    ApprovalButtonRegion always { alwaysStart, alwaysEnd, ApprovalChoice::Always };
+    ApprovalButtonRegion deny   { denyStart,   denyEnd,   ApprovalChoice::Deny   };
+    if (onceStart >= 0) {
+        ApprovalButtonRegion once {
+            onceStart, onceEnd, ApprovalChoice::Once
+        };
+        m_approvalButtons.push_back(once);
+    }
+    m_approvalButtons.push_back(always);
+    m_approvalButtons.push_back(deny);
+    m_approvalRowStart = rowStart;
+    m_approvalRowEnd   = rowEnd;
+}
+
+// ═══════════════════════════════════════════════════════════════════
+//  Web look: tool and file cards
+// ═══════════════════════════════════════════════════════════════════
+// Document shape of one card (every line is a paragraph):
+//
+//   [header object]          one position, draws icon/name/command/tags
+//   <command>                approval cards only, so it can be read in full
+//   <body + errorBody>       present only while the card is open
+//   <approval row>           while an approval is waiting
+//   (short gap line)         not part of the card
+//
+// ChatDisplayCtrl::MarkCard groups the paragraphs and paints the surface.
+
+int ChatDisplay::HitTestCardHeader(const wxPoint& client) const
+{
+    if (!m_webLook) return -1;
+    auto* transcript = dynamic_cast<ChatDisplayCtrl*>(m_displayCtrl);
+    const long card = transcript ? transcript->CardHeaderAt(client) : 0;
+    if (card == 0) return -1;
+    for (size_t i = 0; i < m_toolBlocks.size(); ++i)
+        if (m_toolBlocks[i].cardId == card) return static_cast<int>(i);
+    return -1;   // a card with nothing to open
+}
+
+// Space after a reply.  The web look uses one blank line, and none at all
+// for a step that went straight to a tool without printing anything.
+void ChatDisplay::WriteReplyGap(bool hasText, const wxColour& color)
+{
+    if (!m_webLook)
+        AppendFormattedText("\n\n", color);
+    else if (hasText || m_headerWritten)
+        AppendFormattedText("\n", color);
+}
+
+void ChatDisplay::WriteCardGap()
+{
+    // A blank line in a small size: cards sit closer than paragraphs do.
+    m_displayCtrl->BeginStyle(MakeMonoAttr(m_systemColor, 6));
+    m_displayCtrl->WriteText("\n");
+    m_displayCtrl->EndStyle();
+}
+
+void ChatDisplay::WriteWebToolCard(const ToolBlock& block,
+                                   const std::string& detailBody,
+                                   bool hasDetails, bool expanded)
+{
+    auto* transcript = dynamic_cast<ChatDisplayCtrl*>(m_displayCtrl);
+    if (!transcript) return;
+
+    const int baseSize = ResolveBaseFontSize(m_displayCtrl);
+    wxFont font = m_displayCtrl->GetFont();
+    font.SetPointSize(std::max(8, baseSize - 1));
+    wxFont tagFont = font;
+    tagFont.SetPointSize(std::max(7, baseSize - 3));
+
+    LbToolCardHeader::Data d;
+    d.name = wxString::FromUTF8(block.toolName);
+    // Shell tools get a prompt; everything else keeps its own symbol.
+    const std::string tool = LbLowerAscii(block.toolName);
+    d.icon = (tool == "powershell" || tool == "cmd")
+        ? wxString(">_") : wxString::FromUTF8(block.iconUtf8);
+    if (!block.requiresApproval) {
+        // The header ellipsizes to its own width; this only bounds the work.
+        d.command = wxString::FromUTF8(block.commandEcho).Left(400);
+        d.command.Replace("\r", " ");
+        d.command.Replace("\n", " ");
+        d.command.Replace("\t", " ");
+    }
+    for (const auto& chip : block.statusChips) {
+        LbToolCardHeader::Tag tag;
+        tag.text = wxString::FromUTF8(chip);
+        const bool isExit = chip.compare(0, 5, "exit ") == 0;
+        if (chip == "exit 0")
+            tag.tone = LbToolCardHeader::Tone::Good;
+        else if (isExit || chip == "blocked" || chip == "cancelled" ||
+                 chip == "timed out" || chip == "error")
+            tag.tone = LbToolCardHeader::Tone::Bad;
+        d.tags.push_back(tag);
+    }
+    d.expandable = hasDetails;
+    d.expanded   = expanded;
+    d.font       = font;
+    d.tagFont    = tagFont;
+    d.surface    = m_cardSurface;
+    d.text       = m_stdoutColor;
+    d.muted      = m_systemColor;
+    d.good       = m_nameColor;
+    d.bad        = m_failColor;
+    d.unit       = std::max(1, m_displayCtrl->FromDIP(4));
+    int fw = 0, fh = 0;
+    m_displayCtrl->GetTextExtent("Ag", &fw, &fh, nullptr, nullptr, &font);
+    d.height     = fh + m_displayCtrl->FromDIP(24);
+
+    // Wide cards may hide middle tags and the header cuts the command, so
+    // the open card starts with whatever the one-line header can lose.
+    std::string body;
+    if (hasDetails) {
+        if (block.statusChips.size() > 2) {
+            for (size_t i = 0; i < block.statusChips.size(); ++i)
+                body += (i ? "  \xC2\xB7  " : "") + block.statusChips[i];
+            body += "\n\n";
+        }
+        // detailBody already leads with the command when it was very long.
+        const bool hasCommand = detailBody.compare(0, 14, "Full command:\n") == 0;
+        if (!block.requiresApproval && !hasCommand &&
+            DisplayCharCount(block.commandEcho) > 40)
+            body += "> " + block.commandEcho + "\n\n";
+        body += detailBody;
+    }
+
+    const long cardId    = transcript->NewCardId();
+    const long cardStart = m_displayCtrl->GetInsertionPoint();
+    transcript->WriteToolCardHeader(d);
+    m_displayCtrl->WriteText("\n");
+
+    if (block.requiresApproval && !block.commandEcho.empty()) {
+        // Approval is a decision about this exact command: never cut it to
+        // one line.
+        m_displayCtrl->BeginStyle(MakeMonoAttr(m_stdoutColor, baseSize));
+        m_displayCtrl->WriteText(wxString::FromUTF8(block.commandEcho + "\n"));
+        m_displayCtrl->EndStyle();
+    }
+
+    const long bodyStart = m_displayCtrl->GetInsertionPoint();
+    const bool errorIsFailure = IsStderrFailure(block.statusChips);
+    const long bodyChars = expanded
+        ? WriteToolBodyAtCursor(body, block.errorBody, errorIsFailure) : 0;
+
+    if (hasDetails) {
+        ToolBlockRegion region;
+        region.affordanceStart = -1;
+        region.affordanceEnd   = -1;
+        region.bodyStart       = bodyStart;
+        region.bodyEnd         = bodyStart + bodyChars;
+        region.body            = body;
+        region.errorBody       = block.errorBody;
+        region.expanded        = expanded;
+        region.errorIsFailure  = errorIsFailure;
+        region.cardId          = cardId;
+        region.cardStart       = cardStart;
+        m_toolBlocks.push_back(region);
+    }
+
+    if (block.requiresApproval) {
+        WriteApprovalRow(block);
+        m_approvalCardId    = cardId;
+        m_approvalCardStart = cardStart;
+    }
+
+    // Write the gap before grouping, so it starts out clean.
+    const long cardEnd = m_displayCtrl->GetInsertionPoint() - 1;
+    WriteCardGap();
+    transcript->MarkCard(cardId, cardStart, cardEnd);
+
+    // Files the tool produced get their own cards underneath.
+    for (const auto& file : block.presentedFiles) {
+        PresentFile(file);
+        WriteCardGap();
+    }
+}
+
+void ChatDisplay::WriteWebFileCard(
+    const std::string& title, const std::string& meta,
+    const PresentedFile& file,
+    const std::vector<std::pair<std::string, FileAction>>& actions)
+{
+    auto* transcript = dynamic_cast<ChatDisplayCtrl*>(m_displayCtrl);
+    if (!transcript) return;
+    const int baseSize = ResolveBaseFontSize(m_displayCtrl);
+
+    const auto write = [this](const wxRichTextAttr& attr, const std::string& s) {
+        m_displayCtrl->BeginStyle(attr);
+        m_displayCtrl->WriteText(wxString::FromUTF8(s));
+        m_displayCtrl->EndStyle();
+    };
+    wxRichTextAttr titleAttr = MakeMonoAttr(m_stdoutColor, baseSize);
+    titleAttr.SetFontWeight(wxFONTWEIGHT_BOLD);
+    const wxRichTextAttr metaAttr = MakeMonoAttr(m_systemColor, baseSize);
+    const wxRichTextAttr linkAttr = MakeMonoAttr(m_fileChipColor, baseSize);
+
+    const long start = m_displayCtrl->GetInsertionPoint();
+    write(titleAttr, title);
+    if (!meta.empty()) write(metaAttr, "  \xC2\xB7  " + meta);
+    write(metaAttr, "\n");
+    if (!actions.empty()) {
+        for (size_t i = 0; i < actions.size(); ++i) {
+            if (i) write(metaAttr, "   ");
+            FileChipRegion region;
+            region.startPos = m_displayCtrl->GetInsertionPoint();
+            write(linkAttr, actions[i].first);
+            region.endPos = m_displayCtrl->GetInsertionPoint();
+            region.file   = file;
+            region.action = actions[i].second;
+            m_fileChips.push_back(std::move(region));
+        }
+        write(metaAttr, "\n");
+    }
+    transcript->MarkCard(transcript->NewCardId(), start,
+                         m_displayCtrl->GetInsertionPoint() - 1);
+}
+
+void ChatDisplay::ToggleWebCard(ToolBlockRegion& r)
+{
+    auto* transcript = dynamic_cast<ChatDisplayCtrl*>(m_displayCtrl);
+    if (!transcript) return;
+
+    // The paragraph right after the body (gap line, approval row or a file
+    // card) must keep its own formatting through the edit.
+    const auto following = transcript->SaveParagraphMark(r.bodyEnd);
+
+    if (r.expanded) {
+        const long pivot = r.bodyEnd;
+        const long delta = r.bodyStart - r.bodyEnd;
+        if (delta != 0) {
+            m_displayCtrl->Remove(r.bodyStart, r.bodyEnd);
+            r.bodyEnd = r.bodyStart;
+            ShiftOtherRegions(&r, pivot, delta);
+        }
+    } else {
+        m_displayCtrl->SetInsertionPoint(r.bodyStart);
+        const long inserted =
+            WriteToolBodyAtCursor(r.body, r.errorBody, r.errorIsFailure);
+        const long pivot = r.bodyStart;
+        r.bodyEnd = r.bodyStart + inserted;
+        ShiftOtherRegions(&r, pivot, inserted);
+    }
+    r.expanded = !r.expanded;
+
+    transcript->RestoreParagraphMark(r.bodyEnd, following);
+    if (auto* header = transcript->ToolCardHeaderAt(r.cardStart))
+        header->SetExpanded(r.expanded);
+
+    // Regroup, including an approval row that sits below the body.
+    long cardEnd = r.bodyEnd - 1;
+    if (m_approvalRowStart == r.bodyEnd) cardEnd = m_approvalRowEnd - 1;
+    transcript->MarkCard(r.cardId, r.cardStart, cardEnd);
+
+    m_displayCtrl->LayoutContent();
+    SetInsertionPointToEnd();
+    m_displayCtrl->ShowPosition(r.cardStart);
+    m_displayCtrl->Refresh(false);
+    UpdateFollowFromScrollPosition();
 }
 
 void ChatDisplay::DisplayAssistantPrefix(const std::string& modelName)
@@ -2119,6 +2435,7 @@ void ChatDisplay::DisplayAssistantPrefix(const std::string& modelName, const wxC
 
     // Reset state for the new message
     m_isInThoughtBlock = false;
+    m_answerBreakPending = false;
     m_isFirstAssistantDelta = true;
     m_hasRenderedAssistantContent = false;
     m_thinkProbeBuffer.clear();
@@ -2140,13 +2457,28 @@ void ChatDisplay::DisplayAssistantPrefix(const std::string& modelName, const wxC
         prefixAttr.SetFontFaceName(baseFont.GetFaceName());
     }
 
+    // Web look: one name per turn.  Follow-up steps after a tool card go
+    // straight to the text, with only the spinner while it is on its way.
+    m_headerWritten = !m_webLook || modelName != m_lastHeaderName;
+    if (m_webLook) {
+        if (!m_headerWritten) {
+            StartThinkingIndicator();
+            SetInsertionPointToEnd();
+            HideRichTextCaret(m_displayCtrl);
+            return;
+        }
+        m_lastHeaderName = modelName;
+        prefixAttr.SetTextColour(m_nameColor);
+    }
+
     // The model name is a header on its own line; the reply starts on
     // the line below.  Inline "name: reply" made the name read as just
     // more bold text in replies that are full of bold text.  Starting the
     // reply on a fresh line also means a reply that opens with a list or
     // heading renders at a real line start.
     m_displayCtrl->BeginStyle(prefixAttr);
-    m_displayCtrl->WriteText(wxString::FromUTF8(modelName));
+    m_displayCtrl->WriteText(wxString::FromUTF8(
+        (m_webLook ? "\xE2\x96\xA0 " : "") + modelName));   // small square mark
     m_displayCtrl->EndStyle();
 
     // Spinner sits on the header line after the name:  "gpt-6-luna  |"
@@ -2285,6 +2617,9 @@ void ChatDisplay::DisplayAssistantDelta(const std::string& delta)
             }
 
             m_isInThoughtBlock = false;
+            m_answerBreakPending = m_hasRenderedAssistantContent;
+            if (m_answerBreakPending && !BeginAnswerAfterThought(answer_part))
+                answer_part.clear();
 
             // Trim leading blank space before the first visible answer text.
             if (!m_hasRenderedAssistantContent) {
@@ -2370,6 +2705,8 @@ void ChatDisplay::DisplayAssistantDelta(const std::string& delta)
         if (!m_hasRenderedAssistantContent) {
             trimLeadingWhitespace(remainingDelta);
         }
+        if (m_answerBreakPending && !BeginAnswerAfterThought(remainingDelta))
+            remainingDelta.clear();
 
         if (!remainingDelta.empty()) {
             ClearThinkingIndicator();
@@ -2411,10 +2748,11 @@ void ChatDisplay::DisplayAssistantComplete()
     }
     else {
         m_markdownRenderer->Flush(m_activeAssistantColor);
-        AppendFormattedText("\n\n", m_activeAssistantColor);
+        WriteReplyGap(m_hasRenderedAssistantContent, m_activeAssistantColor);
     }
 
     m_isInThoughtBlock = false;
+    m_answerBreakPending = false;
     m_isFirstAssistantDelta = true;
     m_hasRenderedAssistantContent = false;
     m_thinkProbeBuffer.clear();
@@ -2467,6 +2805,7 @@ void ChatDisplay::CancelPendingAssistantDisplay()
             if (m_markdownRenderer) m_markdownRenderer->PruneCopyLinksFrom(pivot);
 
             m_displayCtrl->Remove(m_currentAssistantStartPos, end);
+            if (m_headerWritten) m_lastHeaderName.clear();  // the name went with it
         }
     }
 
@@ -2475,6 +2814,7 @@ void ChatDisplay::CancelPendingAssistantDisplay()
     }
 
     m_isInThoughtBlock = false;
+    m_answerBreakPending = false;
     m_isFirstAssistantDelta = true;
     m_hasRenderedAssistantContent = false;
     m_thinkProbeBuffer.clear();
@@ -2552,6 +2892,8 @@ void ChatDisplay::DisplayAssistantMessage(const std::string& modelName,
                         if (!thought.empty()) {
                             AppendFormattedText(thought, m_thoughtColor);
                         }
+                        const bool thoughtShown =
+                            thought.find_first_not_of(" \t\r\n") != std::string::npos;
                         // Continue with whatever follows </think>
                         toProcess = toProcess.substr(te + kThinkEnd.size());
                         // strip leading whitespace before the answer
@@ -2560,6 +2902,8 @@ void ChatDisplay::DisplayAssistantMessage(const std::string& modelName,
                             toProcess.clear();
                         else if (fa > 0)
                             toProcess.erase(0, fa);
+                        if (thoughtShown && !toProcess.empty())
+                            BeginAnswerAfterThought(toProcess);
                     }
                 }
             }
@@ -2568,9 +2912,10 @@ void ChatDisplay::DisplayAssistantMessage(const std::string& modelName,
         }
     }
 
-    AppendFormattedText("\n\n", accentColor);
+    WriteReplyGap(!content.empty(), accentColor);
 
     m_isInThoughtBlock = false;
+    m_answerBreakPending = false;
     m_isFirstAssistantDelta = true;
     m_hasRenderedAssistantContent = false;
     m_thinkProbeBuffer.clear();
@@ -2658,6 +3003,9 @@ void ChatDisplay::Clear()
     m_fileChips.clear();
     m_toolBlocks.clear();
     m_hasImageThumbnails = false;
+    m_pressedCard = 0;
+    m_lastHeaderName.clear();
+    m_approvalCardStart = -1;
 
     // Approval card state.  If Clear() ever fires while an approval row
     // is live (unusual, but possible if a new chat is started without
@@ -2671,6 +3019,7 @@ void ChatDisplay::Clear()
     // during streaming would leave m_currentAssistantStartPos and the
     // think-probe buffers pointing at content that no longer exists.
     m_isInThoughtBlock = false;
+    m_answerBreakPending = false;
     m_isFirstAssistantDelta = true;
     m_hasRenderedAssistantContent = false;
     m_thinkProbeBuffer.clear();
@@ -2718,8 +3067,17 @@ void ChatDisplay::ApplyTheme(const ThemeData& theme)
     // buttons all draw in m_fileChipColor: the soft blue, kept readable on
     // the light themes.
     m_fileChipColor = LbTranscriptLinkColour(theme);
-    if (auto* transcript = dynamic_cast<ChatDisplayCtrl*>(m_displayCtrl))
-        transcript->SetUserBubbleColor(blend(theme.bgMain, theme.chatUser, 27));
+    m_webLook     = theme.webLook;
+    m_nameColor   = LbReadableOn(theme.accentButton, theme.bgMain);
+    m_cardSurface = theme.bgInputField;
+    m_failColor   = theme.stopButton;
+    if (auto* transcript = dynamic_cast<ChatDisplayCtrl*>(m_displayCtrl)) {
+        transcript->SetUserBubbleColor(theme.userBubble.IsOk()
+            ? theme.userBubble : blend(theme.bgMain, theme.chatUser, 27));
+        transcript->SetWebLook(
+            theme.webLook ? LbWebLook::ColumnWidth(m_displayCtrl, m_displayCtrl->GetFont()) : 0,
+            theme.bgInputField, theme.borderSubtle);
+    }
 
     if (m_markdownRenderer) {
         m_markdownRenderer->SetCodeColor(theme.mdCode);
@@ -2801,6 +3159,25 @@ void ChatDisplay::ClearAnimation()
 }
 
 // Private helper methods
+
+bool ChatDisplay::BeginAnswerAfterThought(std::string& answer)
+{
+    const size_t first = answer.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) return false;
+    // Drop leading blanks; the break below is ours:
+    // models often send "\n\n" or a single space after </think>.
+    answer.erase(0, first);
+    m_answerBreakPending = false;
+
+    // One blank line between the two, counting breaks the thinking text
+    // already ended with.
+    const long last = m_displayCtrl->GetLastPosition();
+    const wxString tail = m_displayCtrl->GetRange(std::max(0L, last - 2), last);
+    const int have = tail.EndsWith("\n\n") ? 2 : tail.EndsWith("\n") ? 1 : 0;
+    if (have < 2)
+        AppendFormattedText(std::string(static_cast<size_t>(2 - have), '\n'), m_thoughtColor);
+    return true;
+}
 
 void ChatDisplay::AppendFormattedText(const std::string& text, const wxColour& color,
     bool bold, bool italic)

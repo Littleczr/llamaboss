@@ -54,6 +54,10 @@ public:
     bool        GetSelectedKvCacheQ8()    const { return m_selectedKvCacheQ8; }
     bool        GetSelectedMtpEnabled()   const { return m_selectedMtpEnabled; }
 
+    // Set before ShowModal(), read after OK.
+    void SetTypingLlama(bool on) { m_llamaCheckBox->SetValue(on); }
+    bool GetTypingLlama() const  { return m_llamaCheckBox->GetValue(); }
+
     // Non-empty when guided setup requested immediate use of a remote model.
     const std::string& GetConnectionModelToUse() const { return m_connectionModelToUse; }
 
@@ -79,6 +83,15 @@ private:
     void OnResetFolder(wxCommandEvent& event);
     void OnManageConnections(wxCommandEvent& event);
     void OnManageEndpoints(wxCommandEvent& event);
+
+    // Custom theme: import from the clipboard or a file.  The theme is only
+    // written to disk by OK, so Cancel leaves the previous one in place.
+    void OnImportTheme(wxCommandEvent& event);
+    void ImportThemeText(const std::string& json);
+    void UpdateCustomThemeLabel(const std::string& themeName);
+    std::string m_importedTheme;          // accepted theme text, not saved yet
+    bool        m_haveCustomTheme = false;
+    int         m_lastThemeSel = 0;
 
     void CreateControls();
     void PopulateModelList();
@@ -114,6 +127,7 @@ private:
     wxCheckBox*   m_contextMeterCheckBox = nullptr;
     wxCheckBox*   m_kvCacheQ8CheckBox = nullptr;
     wxCheckBox*   m_mtpCheckBox = nullptr;
+    wxCheckBox*   m_llamaCheckBox = nullptr;
     wxButton*     m_okBtn          = nullptr;
     wxButton*     m_cancelBtn      = nullptr;
 

@@ -52,8 +52,9 @@ std::string BuildProjectStateText(const ProjectStatusStrip::State& s)
 
 // Builds the project-side affordance label.  Brackets are part of the
 // label so the visual reads as a terminal-style clickable token.
-std::string BuildProjectActionText(const ProjectStatusStrip::State& /*s*/)
+std::string BuildProjectActionText(const ProjectStatusStrip::State& /*s*/, bool web)
 {
+    if (web) return std::string("Project \xE2\x96\xBE");
     // "\xE2\x96\xBE" == U+25BE down-triangle, signalling a dropdown.  Both
     // states open the project menu on click (mirroring [ Skills v ]), so the
     // label is identical whether or not a project is attached; only the menu
@@ -63,8 +64,9 @@ std::string BuildProjectActionText(const ProjectStatusStrip::State& /*s*/)
 
 // Skill shortcut shown beside the project action in both empty and
 // attached-project states.
-std::string BuildSkillActionText()
+std::string BuildSkillActionText(bool web)
 {
+    if (web) return "Skills \xE2\x96\xBE";
     // Opens the Skills dropdown (New / Open / Open Folder), so it reads as
     // a menu token rather than a single "new" verb.
     return "[ Skills \xE2\x96\xBE ]";
@@ -78,7 +80,8 @@ ProjectStatusStrip::ProjectStatusStrip(wxWindow* parent,
     : m_callbacks(callbacks)
 {
     // Cache theme colors used during incremental updates.
-    m_bgColor     = theme.bgToolbar;
+    m_webLook     = theme.webLook;
+    m_bgColor     = m_webLook ? theme.bgInputField : theme.bgToolbar;
     m_textColor   = theme.textPrimary;
     m_mutedColor  = theme.textMuted;
     // Hover colour: the shared toolbar accent (theme.h).  chatAssistant
@@ -94,6 +97,7 @@ ProjectStatusStrip::ProjectStatusStrip(wxWindow* parent,
     if (m_ejectButton)
         LbIcons::ApplyFlatButton(m_ejectButton, LbIcons::Id::Eject,
                                  theme, m_bgColor);
+    m_separator->Show(!m_webLook);
     RelayoutCurrentState();
 }
 
@@ -279,13 +283,13 @@ void ProjectStatusStrip::RelayoutCurrentState()
     m_stateLabel->Show(m_state.hasProject);
 
     {
-        const std::string actionText = BuildProjectActionText(m_state);
+        const std::string actionText = BuildProjectActionText(m_state, m_webLook);
         m_actionLabel->SetLabel(wxString::FromUTF8(actionText.c_str()));
         m_actionLabel->SetForegroundColour(m_mutedColor);
 
         // Defensive sizing for the affordance.  Both states show
         // "[ Project v ]" now, so a single floor covers them.
-        const int floorWidth = 108;
+        const int floorWidth = m_webLook ? 0 : 108;
         const wxSize measured = m_actionLabel->GetTextExtent(m_actionLabel->GetLabel());
         const int actionWidth = std::max(floorWidth, measured.GetWidth() + 12);
         m_actionLabel->SetMinSize(wxSize(actionWidth, -1));
@@ -293,14 +297,14 @@ void ProjectStatusStrip::RelayoutCurrentState()
     }
 
     {
-        const std::string skillActionText = BuildSkillActionText();
+        const std::string skillActionText = BuildSkillActionText(m_webLook);
         m_skillActionLabel->SetLabel(wxString::FromUTF8(skillActionText.c_str()));
         m_skillActionLabel->SetForegroundColour(m_mutedColor);
         m_skillActionLabel->Show(true);
 
         const wxSize measured =
             m_skillActionLabel->GetTextExtent(m_skillActionLabel->GetLabel());
-        const int actionWidth = std::max(110, measured.GetWidth() + 12);
+        const int actionWidth = std::max(m_webLook ? 0 : 110, measured.GetWidth() + 12);
         m_skillActionLabel->SetMinSize(wxSize(actionWidth, -1));
         m_skillActionLabel->InvalidateBestSize();
     }
@@ -334,7 +338,9 @@ void ProjectStatusStrip::SetEjectVisible(bool visible)
 
 void ProjectStatusStrip::ApplyTheme(const ThemeData& theme)
 {
-    m_bgColor     = theme.bgToolbar;
+    const bool lookChanged = (m_webLook != theme.webLook);
+    m_webLook     = theme.webLook;
+    m_bgColor     = m_webLook ? theme.bgInputField : theme.bgToolbar;
     m_textColor   = theme.textPrimary;
     m_mutedColor  = theme.textMuted;
     m_actionColor = LbInteractiveAccent(theme);
@@ -350,5 +356,9 @@ void ProjectStatusStrip::ApplyTheme(const ThemeData& theme)
         LbIcons::ApplyFlatButton(m_ejectButton, LbIcons::Id::Eject,
                                  theme, m_bgColor);
 
+    if (lookChanged) {
+        if (m_separator) m_separator->Show(!m_webLook);
+        RelayoutCurrentState();
+    }
     if (m_panel) m_panel->Refresh();
 }

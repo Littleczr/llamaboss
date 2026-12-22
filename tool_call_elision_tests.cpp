@@ -11,10 +11,11 @@
 //     "does not match the executed tool call" (why the sidecar must go);
 //   * shortened arguments + no sidecar -> legacy replay succeeds and
 //     carries the shortened arguments.
-// And the copy guard (models re-issue shortened calls verbatim): cut
-// values are spooled and the marker names the file;
-// ContainsArgElisionMarker matches real markers (current and older
-// shapes, raw JSON or decoded) but not a bare grep for the phrase.
+// And the copy guard (models re-issue shortened calls verbatim, and
+// invent the placeholder on new calls): moved values are spooled and the
+// description names the file; ContainsArgElisionMarker matches the meta
+// key and the older in-place markers, but not a grep for either; the
+// rejection text never spells out a placeholder.
 #include "tool_call_elision.h"
 #include "openai_responses.h"
 
@@ -66,6 +67,21 @@ static Array::Ptr MakeToolCalls(const std::string& id, const std::string& args)
     return calls;
 }
 
+static std::string Desc(const Object::Ptr& o, const std::string& key)
+{
+    if (!o || !o->has(ElidedKey())) return {};
+    Object::Ptr m = o->getObject(ElidedKey());
+    return (m && m->has(key)) ? m->getValue<std::string>(key) : std::string();
+}
+
+static bool NoPlaceholderText(const std::string& why)
+{
+    return why.find("TRUNCATED") == std::string::npos &&
+           why.find("elided to fit context") == std::string::npos &&
+           why.find(ElidedKey()) == std::string::npos &&
+           why.find("more bytes") == std::string::npos;
+}
+
 int main()
 {
     // 1. Small arguments are returned byte-identical.
@@ -74,7 +90,8 @@ int main()
         check(ShortenToolCallArguments(small) == small, "small args unchanged");
     }
 
-    // 2. Large script: valid JSON, keys and order kept, value cut + marker.
+    // 2. Large script: valid JSON, short keys kept in order, long value
+    //    moved under the meta key (appended last), real key absent.
     {
         const std::string script = BigScript(3000);
         const std::string args = "{\"command\":" + JStr(script) +
@@ -86,19 +103,25 @@ int main()
         check(o != nullptr, "shortened args are valid JSON");
         if (o) {
             std::vector<std::string> names; o->getNames(names);
-            check(names.size() == 3 && names[0] == "command" && names[1] == "cwd" &&
-                  names[2] == "timeout_ms", "key order preserved");
-            const std::string cmd = o->getValue<std::string>("command");
-            check(cmd.compare(0, 40, script.substr(0, 40)) == 0, "command keeps its head");
-            check(cmd.find("already-executed tool call elided") != std::string::npos, "marker present");
+            check(names.size() == 3 && names[0] == "cwd" && names[1] == "timeout_ms" &&
+                  names[2] == ElidedKey(), "short keys in order, meta key last");
+            check(!o->has("command"), "long value removed from its own key (no truncated body)");
+            const std::string d = Desc(o, "command");
+            check(d.compare(0, std::to_string(script.size()).size() + 6,
+                            std::to_string(script.size()) + " bytes") == 0, "description starts with size");
+            check(d.find("not shown (this call already ran)") != std::string::npos, "description says it already ran");
+            check(d.find("began: " + script.substr(0, 40)) != std::string::npos, "description shows how it began");
             check(o->getValue<std::string>("cwd") == "C:\\work", "short value untouched");
             check(o->getValue<int>("timeout_ms") == 120000, "number untouched");
+            check(out.find("TRUNCATED") == std::string::npos &&
+                  out.find(ArgElisionSentinel()) == std::string::npos, "old in-place marker no longer produced");
         }
         // 3. Idempotent: shortening again changes nothing.
         check(ShortenToolCallArguments(out) == out, "idempotent");
+        check(ContainsArgElisionMarker(out), "guard matches the shortened form");
     }
 
-    // 4. UTF-8: never cut inside a multibyte sequence.
+    // 4. UTF-8: the preview never cuts inside a multibyte sequence.
     {
         std::string s;
         while (s.size() < 2000) s += "\xC3\xA9\xE2\x82\xAC";   // é €
@@ -106,44 +129,61 @@ int main()
             const std::string out = ShortenToolCallArguments("{\"content\":" + JStr(s) + "}", keep);
             Object::Ptr o;
             try { o = ParseObj(out); } catch (...) {}
-            bool ok = o != nullptr;
+            const std::string d = Desc(o, "content");
+            const std::size_t b = d.find("began: ");
+            bool ok = b != std::string::npos && d.size() >= 3 &&
+                      d.compare(d.size() - 3, 3, "...") == 0;
             if (ok) {
-                const std::string v = o->getValue<std::string>("content");
-                const std::size_t m = v.find("... [");
-                ok = m != std::string::npos && m <= keep;
-                // Head must be whole é€ units (2 or 3 bytes) - check by validity:
-                for (std::size_t i = 0; ok && i < m; ) {
+                const std::string v = d.substr(b + 7, d.size() - 3 - (b + 7));
+                ok = v.size() <= keep && s.compare(0, v.size(), v) == 0;
+                for (std::size_t i = 0; ok && i < v.size(); ) {
                     unsigned char c = (unsigned char)v[i];
                     std::size_t len = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : 0;
-                    ok = len && i + len <= m; i += len ? len : 1;
+                    ok = len && i + len <= v.size(); i += len ? len : 1;
                 }
             }
-            if (!ok) { check(false, "utf8 cut at keep=" + std::to_string(keep)); goto utf8done; }
+            if (!ok) { check(false, "utf8 preview at keep=" + std::to_string(keep)); goto utf8done; }
         }
-        check(true, "utf8 cuts land on sequence boundaries (keep 195..205)");
+        check(true, "utf8 previews land on sequence boundaries (keep 195..205)");
     }
 utf8done:
 
-    // 5. Nested arrays/objects are walked.
+    // 5. Long arrays/objects move out whole as JSON; short siblings stay.
     {
         const std::string big = BigScript(1500);
         const std::string args = "{\"edits\":[{\"path\":\"a.cpp\",\"new_text\":" + JStr(big) +
                                  "}],\"dry_run\":false}";
         const std::string out = ShortenToolCallArguments(args);
         Object::Ptr o; try { o = ParseObj(out); } catch (...) {}
-        check(o && o->getArray("edits") && o->getArray("edits")->getObject(0)->getValue<std::string>("path") == "a.cpp" &&
-              o->getArray("edits")->getObject(0)->getValue<std::string>("new_text").size() < 400 &&
-              o->getValue<bool>("dry_run") == false, "nested string shortened, structure kept");
+        const std::string d = Desc(o, "edits");
+        check(o && !o->has("edits") && o->getValue<bool>("dry_run") == false &&
+              d.find("bytes of JSON not shown") != std::string::npos &&
+              d.find("began: [{\"path\":\"a.cpp\"") != std::string::npos,
+              "nested value moved as JSON, its preview names the path");
     }
 
-    // 6. Many small values: falls back to single-key form, still valid.
+    // 6. Many small values in one long array: moved as one JSON value.
     {
         std::string args = "{\"paths\":[";
         for (int i = 0; i < 200; ++i) args += (i ? "," : "") + JStr("C:\\dir\\file_" + std::to_string(i) + ".txt");
         args += "]}";
         const std::string out = ShortenToolCallArguments(args);
         Object::Ptr o; try { o = ParseObj(out); } catch (...) {}
-        check(o && o->has("_elided_arguments") && out.size() < 600, "many-small-values fallback");
+        check(o && !o->has("paths") && !Desc(o, "paths").empty() && out.size() < 600,
+              "long array of small values moved out");
+    }
+
+    // 6b. Many medium values: still over the cap after moving -> fallback.
+    {
+        std::string args = "{";
+        for (int i = 0; i < 12; ++i)
+            args += (i ? "," : "") + JStr("k" + std::to_string(i)) + ":" + JStr(BigScript(350));
+        args += "}";
+        const std::string out = ShortenToolCallArguments(args);
+        Object::Ptr o; try { o = ParseObj(out); } catch (...) {}
+        std::vector<std::string> names; if (o) o->getNames(names);
+        check(o && names.size() == 1 && Desc(o, "arguments").find("bytes of JSON") != std::string::npos &&
+              out.size() < 600, "over-cap object falls back to single meta key");
     }
 
     // 7. Non-JSON arguments: fallback, valid JSON.
@@ -151,7 +191,7 @@ utf8done:
         const std::string raw = "not json " + BigScript(1000);
         const std::string out = ShortenToolCallArguments(raw);
         Object::Ptr o; try { o = ParseObj(out); } catch (...) {}
-        check(o && o->getValue<std::string>("_elided_arguments").compare(0, 9, "not json ") == 0,
+        check(o && Desc(o, "arguments").find("began: not json ") != std::string::npos,
               "non-JSON args fallback");
     }
 
@@ -224,13 +264,12 @@ utf8done:
         catch (const std::exception& e) { ok = false; std::cout << "  threw: " << e.what() << "\n"; }
         check(ok && req.find("\"function_call\"") != std::string::npos &&
               req.find("\"call_9\"") != std::string::npos &&
-              req.find("already-executed tool call elided") != std::string::npos &&
+              req.find(ElidedKey()) != std::string::npos &&
               req.find("\"reasoning\"") == std::string::npos,
               "shortened args + no sidecar replays via legacy path");
     }
 
-
-    // 10. Spool callback: marker names the file; full text handed over intact.
+    // 10. Spool callback: description names the file; full text intact.
     {
         const std::string script = BigScript(3000);
         std::string spooled;
@@ -238,36 +277,60 @@ utf8done:
         const std::string out = ShortenToolCallArguments("{\"command\":" + JStr(script) + "}",
                                                          kKeepChars, kMinElideArgBytes, spool);
         Object::Ptr o; try { o = ParseObj(out); } catch (...) {}
-        const std::string cmd = o ? o->getValue<std::string>("command") : "";
+        const std::string d = Desc(o, "command");
         check(spooled == script, "spool receives the exact full value");
-        check(cmd.find("full text: Vars\\elided_00ff.txt]") != std::string::npos, "marker names the spool file");
-        check(cmd.find("Not runnable as shown") != std::string::npos, "marker says not runnable");
-        check(ContainsArgElisionMarker(cmd), "guard matches decoded marker");
-        check(ContainsArgElisionMarker(out), "guard matches raw JSON marker");
-        check(SpoolPathFromMarker(cmd) == "Vars\\elided_00ff.txt", "spool path from decoded marker");
+        check(d.find("full text: Vars\\elided_00ff.txt; began: ") != std::string::npos, "description names the spool file");
+        check(ContainsArgElisionMarker(out), "guard matches raw JSON shortened form");
         check(SpoolPathFromMarker(out) == "Vars\\elided_00ff.txt", "spool path from raw JSON (backslash collapsed)");
-        const std::string why = CopiedElisionRejection(out);
+        const std::string why = CopiedElisionRejection(out, SpoolState::Exists);
         check(why.find("No tool was executed") == 0 && why.find("Vars\\elided_00ff.txt") != std::string::npos,
               "rejection names the spool file");
+        check(NoPlaceholderText(why), "copied-call rejection never spells out the placeholder");
         check(ShortenToolCallArguments(out, kKeepChars, kMinElideArgBytes, spool) == out, "spooled form idempotent");
-        // A throwing spool degrades to marker-only.
+        // A throwing spool degrades to a description without a path.
         SpoolFn bad = [](const std::string&) -> std::string { throw std::runtime_error("disk"); };
         const std::string out2 = ShortenToolCallArguments("{\"command\":" + JStr(script) + "}",
                                                           kKeepChars, kMinElideArgBytes, bad);
-        check(out2.find("full text") == std::string::npos && ContainsArgElisionMarker(out2), "throwing spool -> marker only");
+        check(out2.find("full text") == std::string::npos && ContainsArgElisionMarker(out2), "throwing spool -> no path");
     }
 
-    // 11. Guard: a verbatim copied shape with the older marker.
+    // 11. Older in-place markers are still caught (chats from earlier
+    //     builds, and models reproducing them).
     {
         const std::string copied =
             "$ErrorActionPreference='Continue'; $ms='C:\\Program Files\\Microsoft Visual Studio\\18\\Communit"
             "... [1306 more bytes of this old, already-executed tool call elided to fit context]";
         check(ContainsArgElisionMarker(copied), "guard matches first-shipped marker (live transcript)");
-        check(CopiedElisionRejection(copied).find("Rewrite the complete arguments") != std::string::npos,
+        const std::string why = CopiedElisionRejection(copied);
+        check(why.find("complete text, written out in full") != std::string::npos,
               "rejection without spool path asks for full rewrite");
+        check(NoPlaceholderText(why), "no-path rejection never spells out the placeholder");
+
+        const std::string truncForm =
+            "{\"path\":\"a.html\",\"content\":\"<html>... [TRUNCATED: 9000 more bytes "
+            "of this old, already-executed tool call elided to fit context. Not runnable as shown; "
+            "full text: Vars\\\\elided_e7945b185a8b1364.txt]\"}";
+        check(ContainsArgElisionMarker(truncForm), "guard matches TRUNCATED form");
+        check(SpoolPathFromMarker(truncForm) == "Vars\\elided_e7945b185a8b1364.txt", "spool path from TRUNCATED form");
     }
 
-    // 12. No false positives on legitimate work about the marker.
+    // 11b. Invented placeholder on a NEW call (the reported loop): the
+    //      named file is missing -> rejection says so, without quoting it.
+    {
+        const std::string invented =
+            "{\"path\":\"game.html\",\"" + std::string(ElidedKey()) +
+            "\":{\"content\":\"9000 bytes not shown (this call already ran); full text: "
+            "Vars\\\\elided_deadbeef00000000.txt; began: <html>...\"}}";
+        check(ContainsArgElisionMarker(invented), "guard matches invented meta key");
+        check(SpoolPathFromMarker(invented) == "Vars\\elided_deadbeef00000000.txt", "spool path from meta key");
+        const std::string why = CopiedElisionRejection(invented, SpoolState::Missing);
+        check(why.find("does not exist") != std::string::npos &&
+              why.find("Vars\\elided_deadbeef00000000.txt") != std::string::npos &&
+              why.find("use edit") != std::string::npos, "missing-file rejection names file and points to edit");
+        check(NoPlaceholderText(why), "missing-file rejection never spells out the placeholder");
+    }
+
+    // 12. No false positives on legitimate work about the placeholders.
     {
         check(!ContainsArgElisionMarker("{\"pattern\":\"already-executed tool call elided to fit context\"}"),
               "grep for the phrase is allowed");
@@ -275,6 +338,14 @@ utf8done:
               "bare sentinel is allowed");
         check(!ContainsArgElisionMarker("[more bytes of this old, already-executed tool call elided to fit context]"),
               "no digits -> allowed");
+        check(!ContainsArgElisionMarker("{\"pattern\":\"_elided_by_llamaboss\",\"path\":\"src\"}"),
+              "grep for the key name is allowed");
+        check(!ContainsArgElisionMarker("{\"pattern\":\"\\\"_elided_by_llamaboss\\\":\",\"path\":\"src\"}"),
+              "grep for the quoted key is allowed");
+        check(!ContainsArgElisionMarker("@context=2\n\"_elided_by_llamaboss\":\nsrc"),
+              "projected (non-JSON) grep args allowed");
+        check(!ContainsArgElisionMarker("{\"edits\":[{\"_elided_by_llamaboss\":1}]}"),
+              "nested key is not the top-level placeholder");
         check(!ContainsArgElisionMarker("Get-ChildItem C:\\src -Recurse"), "ordinary command allowed");
     }
 
