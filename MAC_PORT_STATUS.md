@@ -146,7 +146,7 @@ Intended divergences from Windows. Features that are simply not ported yet are l
 | Build | CMake 4.3.1 + Ninja (Homebrew) |
 | wxWidgets | Homebrew `wxwidgets@3.2` (`wx-config-3.2`) |
 | Poco | Homebrew `poco` 1.15.3 (OpenSSL 3.6) |
-| llama.cpp | release `b11429` = v0.6.0 (matches Windows 0.1.25), `llama-b11429-bin-macos-arm64.tar.gz` (Metal), minimum macOS 13.3 |
+| llama.cpp | release `b13580` (matches Windows 0.1.36), `llama-b13580-bin-macos-arm64.tar.gz` (Metal), minimum macOS 13.3 |
 
 ## Build
 
@@ -189,7 +189,7 @@ When the login keychain has an "Apple Development" (or, failing that, a self-sig
 | 5 | Remote endpoint streams; stop works | **Verified** streaming with OpenRouter GPT 6 Luna (2026-10-11 onward). Stop during a remote stream verified (2026-10-13) |
 | 6 | Shell and Python tools | **Done**: zsh shell tool (2026-10-11), Python helpers and scripts (2026-10-11), `py` session (2026-10-12), web fetch (2026-10-12), bundled Python runtime (2026-10-13) |
 | 7 | File-tool boundaries, protected credentials, packaged app | Credentials in the Keychain **verified**; packaged, notarized app **done** (2026-10-12). File-tool boundary cases (symlinks, case-sensitive volumes) implemented, not systematically tested |
-| 8 | Public Mac release | **Done 2026-10-12**: 0.1.31 notarized and published 2026-12-17 (R2 + site 0.2.18). 0.1.30 notarized and published 2026-12-02 (R2 + site 0.2.17). Beta 0.1.23 on R2 and llamaboss.com. 0.1.24 with the bundled Python notarized and published 2026-10-13 (R2 + site 0.2.9). 0.1.25 notarized and published 2026-10-15 (R2 + site 0.2.11). 0.1.29 notarized and published 2026-11-12 (R2 + site 0.2.14, Mac-only; Windows still 0.1.27) |
+| 8 | Public Mac release | **Done 2026-10-12**: 0.1.36 notarized and published 2026-12-21 (R2; site 0.2.20 in preview). 0.1.31 notarized and published 2026-12-17 (R2 + site 0.2.18). 0.1.30 notarized and published 2026-12-02 (R2 + site 0.2.17). Beta 0.1.23 on R2 and llamaboss.com. 0.1.24 with the bundled Python notarized and published 2026-10-13 (R2 + site 0.2.9). 0.1.25 notarized and published 2026-10-15 (R2 + site 0.2.11). 0.1.29 notarized and published 2026-11-12 (R2 + site 0.2.14, Mac-only; Windows still 0.1.27) |
 
 ## Implemented for macOS (compiles; runtime verification pending unless noted)
 
@@ -1043,3 +1043,31 @@ checkout of 8814026; the 9e8b3d3 packages are refused there. Those are kept in
 5. File-tool boundary cases on the Mac (symlinks, case-sensitive volume), milestone 7.
 6. The `Tests/` suite now also runs on the Mac (`macos/run_native_tests.zsh`); see the
    0.1.25 section for the expected non-Mac failures. The Qwen 3.5 4B MTP test model stays.
+
+## Mac 0.1.36 — 2026-12-21
+
+- **Merge** of main 52a28a7 ("LlamaBoss 0.1.36") as e3a790e, no conflicts. LLAMABOSS_VERSION comes from
+  main (0.1.36); the Mac override was already gone (61caec1).
+- **llama.cpp b13580** (sha256 710cc6cd…, matches GitHub's digest): `llama-server --version` build 13580,
+  commit 5e6424ef9. b12974 and its tarball moved to `third_party/dl/superseded/`. libllama/libmtmd contain
+  muse-glimmer; no Muse Glimmer GGUF on the Mac, so not loaded. Qwen3.5-4B-MTP runs on it in the app.
+- **Tests**: 18 standalone targets pass; command_policy_tests 13 PowerShell checks (N/A on the Mac) and
+  Tests/ 104/112 (7 `Vars\` separator cases + stale R0_S3) as in 0.1.31. No new failures.
+  `run_native_tests.zsh` runs four targets at a time.
+- **First run of the 0.1.36 UI on a Mac**, checked on screen: LlamaBoss Web (bubbles, tool cards open and
+  close, approval card, Send/Stop, resize 840–1800 wide), Nord and Light against the 0.1.31 app (empty
+  window pixel-identical; chats differ only by the new blank line after thinking), theme import from file
+  and clipboard (both survive a restart), typing llama (off by default; think, mouse, type; no gray band,
+  also at 2x).
+- **Mac fixes** (Windows view identical to main):
+  - d03828a mouse wheel, trackpad and drag-select scroll the chat (wxOSX ScrollLines returned false;
+    0.1.31 had this too).
+  - d650217 web look: message field uses the card's exact colour, New Chat has no second frame, UI point sizes.
+  - b53cbcd shell and Python output: ANSI colour codes stripped (verified in the notarized app's agent).
+  - 42380c2 System theme follows the Mac's light/dark appearance at startup (was always dark).
+  - c1aa119 message box: smart quotes and dashes off, so typed commands stay as typed.
+- **DMG** `dist/LlamaBoss-0.1.36-macOS.dmg`, 57,262,741 bytes, SHA-256 `62ec3acd793b565b23bb8a8d90279c23dd39476618678ee498c351139aef83fc`,
+  notarized (Accepted, id 6a2f9a98-0846-472b-abd5-3e76c28d9b5d), stapled, Gatekeeper "Notarized Developer ID"; 11 llama files kept.
+  R2 `LlamaBoss_Beta_v0.1.36_macOS.dmg` re-downloaded and hash-matched; share `Releases/Mac/`
+  (+ _SHA256.txt); notes `Releases/notes/0.1.36-mac.md`; log `dist/package-0.1.36.log`.
+- **Site 0.2.20**: preview only until Cesar approves it (repo llamaboss-website, branch web-look-themes).
