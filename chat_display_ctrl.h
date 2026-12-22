@@ -540,6 +540,20 @@ protected:
         return wxRichTextCtrl::ScrollIntoView(position, keyCode);
     }
 
+#ifdef __WXMAC__
+    // wxOSX has no wxWindow::ScrollLines (the base returns false), so the
+    // wheel, the trackpad and drag-select autoscroll did nothing here.
+    // One line is one scroll unit, as with the scrollbar's own line step.
+    bool ScrollLines(int lines) override {
+        int x = 0, y = 0;
+        GetViewStart(&x, &y);
+        Scroll(-1, std::max(0, y + lines));
+        int newY = 0;
+        GetViewStart(&x, &newY);
+        return newY != y;
+    }
+
+#endif
     void SetupScrollbars(bool atTop = false, bool fromOnPaint = false) override {
         wxRichTextCtrl::SetupScrollbars(atTop, fromOnPaint);
         // Every relayout funnels through here (LayoutContent, Thaw, resize,
