@@ -3108,6 +3108,8 @@ private:
 
         result.stdoutText = NormalizeProcessOutputUtf8(pr.out);
         result.stderrText = NormalizeProcessOutputUtf8(pr.err);
+        lb_ansi::StripInPlace(result.stdoutText);   // before the progress fold
+        lb_ansi::StripInPlace(result.stderrText);
         lb_progressfold::TidyCapturedStreams(result.stdoutText, result.stderrText);
         result.exitCode  = pr.exitCode;
         result.timedOut  = pr.timedOut;

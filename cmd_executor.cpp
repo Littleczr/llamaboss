@@ -1813,6 +1813,9 @@ private:
         if (result.stdoutTruncated) trimUtf8Tail(result.stdoutText);
         if (result.stderrTruncated) trimUtf8Tail(result.stderrText);
 
+        // TERM=dumb stops most colour codes at the source; drop the rest.
+        lb_ansi::StripInPlace(result.stdoutText);
+        lb_ansi::StripInPlace(result.stderrText);
         lb_progressfold::TidyCapturedStreams(result.stdoutText, result.stderrText);
 
         auto appendLine = [](std::string& s, const std::string& line) {
