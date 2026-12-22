@@ -238,11 +238,26 @@ void MatchFieldToCard(wxTextCtrl* field)
         [(NSTextView*)v setBackgroundColor:want];
 }
 
+// macOS turns typed '...', "..." and -- into curly quotes and a dash, which
+// breaks commands and code written in the message box.
+void KeepTypedText(wxTextCtrl* field)
+{
+    if (!field->IsMultiLine()) return;
+    NSView* v = (NSView*)field->GetHandle();
+    if ([v isKindOfClass:[NSScrollView class]]) v = [(NSScrollView*)v documentView];
+    if (![v isKindOfClass:[NSTextView class]]) return;
+    NSTextView* text = (NSTextView*)v;
+    if ([text isAutomaticQuoteSubstitutionEnabled]) [text setAutomaticQuoteSubstitutionEnabled:NO];
+    if ([text isAutomaticDashSubstitutionEnabled])  [text setAutomaticDashSubstitutionEnabled:NO];
+}
+
 void StyleTree(wxWindow* w, const ThemeData& theme)
 {
     if (auto* btn = dynamic_cast<wxButton*>(w)) StyleButton(btn, theme);
-    else if (theme.webLook)
-        if (auto* field = dynamic_cast<wxTextCtrl*>(w)) MatchFieldToCard(field);
+    else if (auto* field = dynamic_cast<wxTextCtrl*>(w)) {
+        KeepTypedText(field);
+        if (theme.webLook) MatchFieldToCard(field);
+    }
     for (wxWindow* child : w->GetChildren()) StyleTree(child, theme);
 }
 
